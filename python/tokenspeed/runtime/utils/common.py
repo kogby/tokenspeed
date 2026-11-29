@@ -140,12 +140,28 @@ def maybe_set_numa_aware_cpu_affinity(device_id: int) -> None:
     )
 
 
+@functools.cache
+def _is_integrated_cuda_device(gpu_id: int) -> bool:
+    """Whether the CUDA device shares one physical memory pool with the CPU."""
+    try:
+        return bool(
+            getattr(torch.cuda.get_device_properties(gpu_id), "is_integrated", False)
+        )
+    except (RuntimeError, AssertionError):
+        return False
+
+
 def get_available_gpu_memory(
     device, gpu_id, distributed=False, empty_cache=True, cpu_group=None
 ):
     """
     Get available memory for cuda:gpu_id device.
     When distributed is True, the available memory is the minimum available memory of all GPUs.
+    On an integrated GPU (CPU and GPU share one memory pool, e.g. GB10),
+    cudaMemGetInfo does not count reclaimable memory such as the page cache as
+    free, although a device allocation reclaims it, so the host's available
+    memory is used instead:
+    https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/#estimating-total-allocatable-device-memory-on-an-integrated-gpu-device
     """
     if device in {"cuda", "npu"}:
         device_module = torch.get_device_module(device)
@@ -162,7 +178,9 @@ def get_available_gpu_memory(
 
         if empty_cache:
             device_module.empty_cache()
-        free_gpu_memory, _ = device_module.mem_get_info(gpu_id)
+        free_gpu_memory, total_gpu_memory = device_module.mem_get_info(gpu_id)
+        if device == "cuda" and _is_integrated_cuda_device(gpu_id):
+            free_gpu_memory = min(psutil.virtual_memory().available, total_gpu_memory)
 
     if distributed:
         tensor = torch.tensor(free_gpu_memory, dtype=torch.float32)
