@@ -52,6 +52,7 @@ fn register(p: &mut OutputProcessor, request: TokenizedGenerateReqInput) {
             lm_head_tp_under_dp: false,
             computes_prompt_logprobs: false,
         },
+        deferred_demotion: true,
     };
     let Some(Admitted::Run(mut admission)) = admit(request, &limits) else {
         panic!("expected the request to be admitted");

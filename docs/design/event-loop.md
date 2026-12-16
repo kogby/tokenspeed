@@ -806,6 +806,7 @@ single call:
 | Module | Owns |
 | --- | --- |
 | `ingress` | validating a request against what the engine serves, its sampling defaults and budget, the scheduler request |
+| `cache_demotion` | the cache owners' running requests and the demotions their `cache_demote_after_s` scheduled |
 | `output` | committing a forward's results: request state, the scheduler's events, the frontend's outputs, logprobs |
 | `cache_ops` | the open cache-op count and the replica-agreed acknowledgments |
 | `l3` | the replica's agreement on its storage executors' reports: the clock, the forward and storage permissions, the queue pressure, each storage operation's outcome |
@@ -1903,7 +1904,8 @@ For orientation, one `EventLoop::round`:
    request; with L3 every member's storage executor report rides the same
    exchange. Admit them in arrival order — a control operation and the
    requests before it keep their order — then apply the pause edges, admit
-   the grammar queue and the EPD staged requests that are ready, and run the
+   the grammar queue and the EPD staged requests that are ready, demote the
+   cache owners whose `cache_demote_after_s` came due, and run the
    same-round gate.
 2. Agree the L3 reports into the round's storage tick (without L3, a tick
    only when a freeze starts or ends); while a cache op is open, poll the
@@ -1987,8 +1989,9 @@ For orientation, one `EventLoop::round`:
    adopting the last stage's results first) and poll the PD transfers.
 5. **Advance the scheduler (tail)** with the round's `events`, publish KV
    events (once), release the data plane's state for the requests that
-   ended, send the round's outputs with the scheduler's load, resolve any
-   pending pause or release drain, and send the control replies.
+   ended and start their cache owners' `cache_demote_after_s` clocks, send
+   the round's outputs with the scheduler's load, resolve any pending pause
+   or release drain, and send the control replies.
 
 On a D node, attention backends that validate landed cache pages can opt in to
 remote admission metadata. Before the pull, the executor copies each admitted

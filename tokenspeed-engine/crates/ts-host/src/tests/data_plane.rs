@@ -744,6 +744,7 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
         multimodal: None,
         embeddings: Vec::new(),
         constraint: None,
+        cache_demote_after: None,
     };
     data_plane.admit(&[request]).unwrap();
     data_plane.ask(|reply| Op::Barrier { reply }).unwrap();

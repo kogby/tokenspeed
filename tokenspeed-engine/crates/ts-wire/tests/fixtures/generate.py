@@ -117,6 +117,7 @@ def _generate_minimal() -> list[bytes]:
             cache_group_id=None,
             shared_prefix_tokens=[],
             return_full_vocab_topk=False,
+            cache_demote_after_s=None,
             rid="r-min",
             input_ids=[1, 2, 3],
             sampling_params=SamplingParams(),
@@ -161,6 +162,7 @@ def _generate_text() -> list[bytes]:
     return _add(
         TokenizedGenerateReqInput(
             return_full_vocab_topk=False,
+            cache_demote_after_s=2.5,
             rid="r-text",
             http_worker_ipc="ipc:///tmp/worker",
             input_text="héllo wörld",
@@ -245,6 +247,7 @@ def _generate_multimodal() -> list[bytes]:
             cache_group_id=None,
             shared_prefix_tokens=[],
             return_full_vocab_topk=False,
+            cache_demote_after_s=None,
             rid="r-mm",
             input_ids=list(range(60)),
             sampling_params=sampling_params,

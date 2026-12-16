@@ -697,6 +697,11 @@ impl HostConfig {
                         computes_prompt_logprobs: role != Role::Decode,
                     }
                 },
+                deferred_demotion: config
+                    .getattr("replica_ranks")?
+                    .extract::<Vec<usize>>()?
+                    .len()
+                    == 1,
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,

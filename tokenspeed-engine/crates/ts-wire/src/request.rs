@@ -111,6 +111,10 @@ wire_struct! {
         pub peer_expected_tokens: Option<u64> = None,
         /// Request binary full-vocabulary head/tail rows, with top_logprobs_num K.
         pub return_full_vocab_topk: bool = false,
+        /// Seconds after the cache owner's (group, else session) last running
+        /// request ends before the engine demotes the owner's idle cached
+        /// blocks; a later request of the owner cancels it.
+        pub cache_demote_after_s: Option<f64> = None,
     }
 }
 
@@ -148,6 +152,7 @@ impl TokenizedGenerateReqInput {
             peer_holder: None,
             peer_expected_tokens: None,
             return_full_vocab_topk: false,
+            cache_demote_after_s: None,
         }
     }
 }

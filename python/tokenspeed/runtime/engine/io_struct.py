@@ -156,6 +156,10 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Router estimate of additional usable peer tokens beyond the local prefix.
     peer_expected_tokens: int | None = None
     return_full_vocab_topk: bool = False
+    # Seconds after the cache owner's (group, else session) last running
+    # request ends before the engine demotes the owner's idle cached blocks;
+    # a later request of the owner cancels it. None schedules nothing.
+    cache_demote_after_s: float | None = None
     # array_like declaration order is the wire contract; append new fields here.
 
 

@@ -73,6 +73,7 @@ use ts_wire::{
 
 use crate::{
     batch_log::{BatchLogConfig, BatchLogger, RoundStats},
+    cache_demotion::{CacheOwner, DeferredDemotions},
     cache_ops::{CacheOpError, CacheOps},
     codec::{Reader, Writer},
     control::{self, ControlConfig, Controls, Drain, Effect},
@@ -810,6 +811,9 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// EPD: admissions waiting for their images' embeddings, in staging
     /// order (rank-identical, the order the receiver reports them in).
     staged: Vec<Submission>,
+    /// The cache owners' running requests and the demotions their
+    /// `cache_demote_after_s` scheduled.
+    cache_demotions: DeferredDemotions,
     epd_gate: Option<crate::epd_admission::Gate>,
     /// PD bootstrap rooms reserved by admitted requests not yet registered
     /// with `transfer`.
@@ -950,6 +954,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             deferred_flushes: 0,
             withheld: Vec::new(),
             staged: Vec::new(),
+            cache_demotions: DeferredDemotions::default(),
             epd_gate,
             pending_rooms: PendingRooms::default(),
             dp_idle: true,
@@ -1176,6 +1181,32 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         true
     }
 
+    /// Demote the cache owners whose `cache_demote_after_s` came due
+    /// (`cache_demotion`). Scheduler metadata only, as the
+    /// `demote_cache_groups` / `demote_sessions` calls: a single-member
+    /// replica alone admits the field, so no other rank must agree.
+    fn demote_due_cache_owners(&mut self) {
+        let due = self.cache_demotions.take_due(Instant::now());
+        if !due.cache_group_ids.is_empty() {
+            let demoted = self
+                .scheduler
+                .demote_cache_groups(&due.cache_group_ids, false);
+            tracing::debug!(
+                cache_group_ids = ?due.cache_group_ids,
+                demoted,
+                "deferred cache demotion"
+            );
+        }
+        if !due.session_ids.is_empty() {
+            let demoted = self.scheduler.demote_sessions(&due.session_ids, false);
+            tracing::debug!(
+                session_ids = ?due.session_ids,
+                demoted,
+                "deferred cache demotion"
+            );
+        }
+    }
+
     /// One round, with this rank's stop request. Returns whether the ranks
     /// agreed to stop after it.
     pub fn round(&mut self, stop_requested: bool) -> Result<bool, LoopError> {
@@ -1252,6 +1283,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.promote_embeddings(decisions, &mut outputs, &mut released)?;
         self.drain_grammar_queue(&mut outputs, &mut released)?;
         self.drain_staged(&mut outputs, &mut released)?;
+        // After the admissions, so an owner back this round keeps its cache.
+        self.demote_due_cache_owners();
         // A reload past its timeout expires on every replica member in the same round.
         if self.controls.reload_pending() {
             let timed_out = self.controls.reload_timed_out(Instant::now());
@@ -1424,6 +1457,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if !released.is_empty() {
             let retirement_id = self.issue_replay_retirement();
             self.data_plane.release(&released, retirement_id)?;
+            self.cache_demotions.release(&released, Instant::now());
         }
         self.send_outputs_and_load(outputs);
         // A deferred pause or release resolves once the scheduler drained.
@@ -4842,6 +4876,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.data_plane.admit(&admissions)?;
         let mut submissions = Vec::with_capacity(admissions.len());
         for (admission, room_lease) in admissions.into_iter().zip(room_leases) {
+            // Released with the data plane's release of it.
+            if let Some(owner) =
+                CacheOwner::of(&admission.spec.cache_group_id, &admission.spec.session_id)
+            {
+                self.cache_demotions
+                    .register(&admission.rid, owner, admission.cache_demote_after);
+            }
             self.outputs.register(
                 admission.rid.clone(),
                 admission.state,

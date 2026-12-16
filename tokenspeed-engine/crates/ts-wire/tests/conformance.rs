@@ -161,6 +161,7 @@ fn generate_text() {
         "generate_text",
         TokenizedGenerateReqInput {
             return_full_vocab_topk: false,
+            cache_demote_after_s: Some(2.5),
             rid: Some(StrOrList::One(s("r-text"))),
             http_worker_ipc: Some(s("ipc:///tmp/worker")),
             input_text: Some(s("héllo wörld")),
@@ -798,6 +799,8 @@ fn generate_from_an_older_client_preserves_session_and_tokens() {
     let Value::Array(mut fields) = decode_frames::<Value>(&frames[1..]).unwrap() else {
         panic!("generate messages must be arrays");
     };
+    assert_eq!(fields.pop(), Some(Value::from(2.5)));
+    expected.cache_demote_after_s = None;
     assert_eq!(fields.pop(), Some(Value::from(false)));
     assert_eq!(fields.pop(), Some(Value::from(128)));
     expected.peer_expected_tokens = None;

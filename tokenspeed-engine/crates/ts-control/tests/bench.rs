@@ -450,6 +450,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
                 lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
+            deferred_demotion: true,
         },
         kv_total_pages: pages as i64,
         kv_token_capacity: (pages * shape.page) as i64,

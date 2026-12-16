@@ -2169,6 +2169,7 @@ fn loop_config(in_flight_depth: usize, pipeline: bool, setup: &Setup) -> LoopCon
                 lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: pd.is_none_or(|pd| pd.role != Role::Decode),
             },
+            deferred_demotion: true,
         },
         kv_total_pages,
         kv_token_capacity: kv_total_pages * 16,

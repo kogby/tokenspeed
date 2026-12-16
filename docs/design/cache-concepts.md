@@ -3823,6 +3823,19 @@ A group tag does not synthesize missing intermediate states, pin every cut's
 prefix, or guarantee a hit. See `scheduler.md` for the input-checkpoint boundary
 and retention rules.
 
+A request may also carry `cache_demote_after_s`, which lets the engine time the
+same hint for a caller that knows how long its owner will stay idle, such as an
+agent handing its turn to a slow tool. Its owner is the request's group when
+nonempty, else its session; a request with neither is refused. When the
+owner's last running request ends, the engine applies the `ended = false` hint
+to it after that request's delay, unless a new request of the owner arrives
+first, which cancels it (`ts-control/src/cache_demotion.rs`). Like the explicit
+calls, it lowers recency and moves no data: a demoted block leaves the Device
+first under pressure and then follows the tier's ordinary write-back. The
+deadline reads the rank's own clock, so only an engine whose scheduler replica
+has one member admits the field; mirrored schedulers would apply it in
+different rounds and diverge.
+
 Owner registries hold weak references. Request access handles and live cache
 entries own the tags; reclamation releases them. Periodic sweeping bounds
 expired registry keys, including workloads that create a new group per batch.

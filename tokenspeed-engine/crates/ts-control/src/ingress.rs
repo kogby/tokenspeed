@@ -25,13 +25,14 @@
 //! An invalid request is not dropped, which would leave the frontend's stream
 //! open forever: it is admitted finished with an abort carrying the reason.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use ts_pd::{BootstrapInfo, EmbeddingItem};
 use ts_scheduler::{profile, RequestSpec};
 use ts_wire::{SamplingParams, StrOrList, TokenizedGenerateReqInput};
 
 use crate::{
+    cache_demotion::{self, CacheOwner},
     grammar::{ReasoningGrammar, ThinkingBudgetTokens},
     request::{
         LogprobRequest, ReasoningTokens, RequestState, MAX_CACHE_SESSION_ID_BYTES,
@@ -71,6 +72,10 @@ pub struct IngressLimits {
     pub reasoning_usage: Option<ReasoningGrammar>,
     /// Which logprobs beyond the sampled tokens' the engine returns.
     pub logprobs: LogprobServability,
+    /// Requests may carry `cache_demote_after_s`: the scheduler replica has
+    /// one member, as the demotion deadline reads this rank's clock
+    /// (`cache_demotion`).
+    pub deferred_demotion: bool,
 }
 
 /// Most top-k alternatives a request may ask for per position.
@@ -199,6 +204,9 @@ pub struct Admission {
     pub embeddings: Vec<EmbeddingItem>,
     /// What its output is held to, if anything.
     pub constraint: Option<Constraint>,
+    /// How long after its cache owner's last running request ends the
+    /// owner's idle blocks are demoted (`cache_demote_after_s`).
+    pub cache_demote_after: Option<Duration>,
 }
 
 /// What an admitted request's output is held to: at most one matcher.
@@ -331,6 +339,15 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
                 })
         })
         .or_else(|| {
+            request.cache_demote_after_s.and_then(|seconds| {
+                let owner = CacheOwner::of(
+                    request.cache_group_id.as_deref().unwrap_or_default(),
+                    request.cache_session_id.as_deref().unwrap_or_default(),
+                );
+                cache_demotion::refusal(seconds, owner.as_ref(), limits.deferred_demotion)
+            })
+        })
+        .or_else(|| {
             (request.shared_prefix_tokens.len() > 64 || request.shared_prefix_tokens.iter().any(|&boundary|
                 boundary <= 0 || boundary as usize >= request.input_ids.as_ref().map_or(0, Vec::len)))
                 .then(|| "shared_prefix_tokens requires at most 64 positive boundaries shorter than the input".to_owned())
@@ -438,6 +455,8 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         });
     }
 
+    // Validated above: finite and within its bound.
+    let cache_demote_after = request.cache_demote_after_s.map(Duration::from_secs_f64);
     let spec = RequestSpec {
         request_id: rid.clone(),
         // Registration allocates this after all admission checks have passed.
@@ -472,6 +491,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         multimodal,
         embeddings: embeddings.unwrap_or_default(),
         constraint,
+        cache_demote_after,
     })))
 }
 
@@ -847,6 +867,7 @@ mod tests {
                 lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
+            deferred_demotion: true,
         }
     }
 
@@ -1008,6 +1029,50 @@ mod tests {
             let message = refused_message(admit(request, &limits()).unwrap());
             assert!(message.contains("cache_group_id"), "{message}");
         }
+    }
+
+    #[test]
+    fn a_cache_demotion_delay_needs_an_owner_and_a_single_member_replica() {
+        let tagged = |group: Option<&str>, session: Option<&str>, seconds: f64| {
+            let mut request = request("r1", vec![1, 2, 3], SamplingParams::default());
+            request.cache_group_id = group.map(str::to_owned);
+            request.cache_session_id = session.map(str::to_owned);
+            request.cache_demote_after_s = Some(seconds);
+            request
+        };
+        for (group, session) in [(Some("agent"), None), (None, Some("chat"))] {
+            let Some(Admitted::Run(admission)) = admit(tagged(group, session, 2.5), &limits())
+            else {
+                panic!("expected admission for an owned delay");
+            };
+            assert_eq!(
+                admission.cache_demote_after,
+                Some(Duration::from_millis(2500))
+            );
+        }
+        let Some(Admitted::Run(untimed)) = admit(
+            request("r1", vec![1, 2, 3], SamplingParams::default()),
+            &limits(),
+        ) else {
+            panic!("expected admission without a delay");
+        };
+        assert_eq!(untimed.cache_demote_after, None);
+
+        for (group, session) in [(None, None), (Some(""), Some(""))] {
+            let message = refused_message(admit(tagged(group, session, 1.0), &limits()).unwrap());
+            assert!(message.contains("cache_group_id"), "{message}");
+        }
+        for seconds in [-1.0, f64::NAN, f64::INFINITY] {
+            let message =
+                refused_message(admit(tagged(Some("agent"), None, seconds), &limits()).unwrap());
+            assert!(message.contains("cache_demote_after_s"), "{message}");
+        }
+        let mirrored = IngressLimits {
+            deferred_demotion: false,
+            ..limits()
+        };
+        let message = refused_message(admit(tagged(Some("agent"), None, 1.0), &mirrored).unwrap());
+        assert!(message.contains("one member"), "{message}");
     }
 
     #[test]

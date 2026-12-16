@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 pub mod batch_log;
+mod cache_demotion;
 pub mod cache_ops;
 pub mod calls;
 mod codec;
