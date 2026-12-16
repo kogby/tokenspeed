@@ -1,0 +1,126 @@
+# MIT License
+#
+# Copyright (c) 2026 LightSeek Foundation <contact@lightseek.org>
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""The engine arguments of the cache tier layouts the runs compare.
+
+* ``none``: Device only. An evicted prefix is dropped, and the agent's next
+  request computes it again.
+* ``host``: Device and Host L2, which evicted prefixes are written back to.
+  On a discrete GPU Host L2 is separate memory; on a unified-memory machine
+  such as GB10 it is the same DRAM as the Device pool, so it adds no
+  capacity. It matches what llama.cpp's slot files measured there: they
+  never left the page cache.
+* ``disk``: Device, a small Host L2 and the Disk tier on a local NVMe drive
+  (``docs/configuration/cache-tiers.md``, "Local Disk tier"). Host L2 stages
+  what the Disk tier writes and reads; the Disk tier uses O_DIRECT, so what
+  it holds leaves memory.
+
+Every layout also turns the retraction snapshot pool off: a request the
+Device pool cannot hold aborts, and the replay fails, instead of moving to
+Host memory unseen.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+TIERS = ("none", "host", "disk")
+
+
+@dataclass(frozen=True, slots=True)
+class TierSizes:
+    """The sizes the ``host`` and ``disk`` layouts need; None where unused."""
+
+    # Host L2 per rank, in GB (``--kvstore-size``).
+    host_gb: int | None
+    # A directory on a local NVMe file system with O_DIRECT (ext4 or XFS).
+    disk_dir: Path | None
+    disk_gb: float | None
+    # "io_uring" or "psync".
+    disk_io: str | None
+    # The write budget, which protects the drive's endurance.
+    disk_write_mbps: int | None
+
+    def validate(self, tiers: set[str]) -> None:
+        if tiers & {"host", "disk"} and self.host_gb is None:
+            raise ValueError("the host and disk tiers need --host-l2-gb")
+        disk = (self.disk_dir, self.disk_gb, self.disk_io, self.disk_write_mbps)
+        if "disk" in tiers and any(value is None for value in disk):
+            raise ValueError(
+                "the disk tier needs --disk-dir, --disk-gb, --disk-io and "
+                "--disk-write-mbps"
+            )
+
+
+def tier_args(tier: str, sizes: TierSizes) -> list[str]:
+    """The engine arguments that select ``tier``'s cache layout."""
+    if tier == "none":
+        return ["--disable-kvstore", "--retraction-snapshot-ratio", "0"]
+    host = [
+        "--kvstore-size",
+        str(sizes.host_gb),
+        "--kvstore-write-policy",
+        "write_back",
+        "--retraction-snapshot-ratio",
+        "0",
+    ]
+    if tier == "host":
+        return host
+    if tier == "disk":
+        return [
+            *host,
+            "--disk-tier-paths",
+            str(sizes.disk_dir),
+            "--disk-tier-size-gb",
+            str(sizes.disk_gb),
+            "--disk-tier-io",
+            str(sizes.disk_io),
+            "--disk-tier-write-mbps",
+            str(sizes.disk_write_mbps),
+        ]
+    raise ValueError(f"unknown tier {tier!r}")
+
+
+def engine_args(
+    *,
+    model: str,
+    base_args: list[str],
+    tier: str,
+    sizes: TierSizes,
+    kv_tokens: int,
+    metrics_port: int,
+) -> list[str]:
+    """A run's full engine command line: the model, the deployment's own
+    arguments, the tier layout, a Device pool of ``kv_tokens`` tokens and
+    Prometheus metrics on ``metrics_port``."""
+    return [
+        "--model",
+        model,
+        *base_args,
+        *tier_args(tier, sizes),
+        "--max-total-tokens",
+        str(kv_tokens),
+        "--enable-metrics",
+        "--metrics-port",
+        str(metrics_port),
+    ]
