@@ -15036,6 +15036,73 @@ TEST(RestoreWriteBackTest, ARestoreDropsASupersededInputRatherThanWritingItBack)
     }
 }
 
+// A superseded input of a session demoted without ending shares the idle
+// session's epoch 0 but not its rule: an admission that evicts it drops it as
+// the request's reclaim, while it writes the session's pages back.
+TEST(SessionDemotionWriteBackTest, AnIdleSessionsSupersededInputIsStillDropped) {
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 2},
+    };
+    BlockPool pool(8, {1});
+    BlockPool host_pool(8, {1});
+    CacheCoordinator coordinator = MakeCoordinator(
+        specs, 2, pool, /*enable_l3_storage=*/false, &host_pool, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+        /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+    // Two pages and a one-token tail, published by a request of session "s"
+    // whose finish then marks the tail, its input, superseded.
+    const std::vector<std::int32_t> tokens = MakeTokens(5);
+    const std::vector<std::string> pages = ContentHashes({{tokens[0], tokens[1]}, {tokens[2], tokens[3]}});
+    const TailPublication tail{.tail_tokens = 1,
+                               .hash = ContentHash{HashPrefixPage(token_span(tokens).subspan(4), pages.back())}};
+    {
+        std::vector<BlockTable> tables(1);
+        const std::array demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{5}}};
+        const std::optional<AdmissionResult> admitted = coordinator.Admit(
+            coordinator.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
+            /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, "s", /*cache_group_id=*/{});
+        ASSERT_TRUE(admitted);
+        coordinator.CacheCompletedBlocks(
+            tables,
+            RequestProgress{.completed_pages = CompletedPages{.prefix_hashes = pages,
+                                                              .first_new_prefix_page = 0,
+                                                              .tail = tail,
+                                                              .boundary_kind = CacheBoundaryKind::kEndpoint},
+                            .num_computed_tokens = 5},
+            admitted->access_epoch);
+        coordinator.Free(tables);
+        coordinator.MarkSupersededStateInput(tail.hash, admitted->access_epoch);
+    }
+    ASSERT_EQ(coordinator.DemoteSession("s", /*ended=*/false), 2u) << "the two pages; the tail is at epoch 0 already";
+
+    const auto metadata_of = [&](const std::string& hash) {
+        const CacheKey key = Key(hash, 0);
+        return *coordinator.GroupPrefixIndex(0).MetadataFor(
+            pool, *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, key));
+    };
+    const PrefixCacheIndex::CachedBlockMetadata input = metadata_of(tail.hash.ToString());
+    ASSERT_EQ(input.eviction.last_access_epoch, CacheStore::kSupersededAccessEpoch);
+    EXPECT_FALSE(input.session_demoted);
+    EXPECT_TRUE(CacheStore::IsSupersededEntry(input));
+    const PrefixCacheIndex::CachedBlockMetadata page = metadata_of(pages[1]);
+    ASSERT_EQ(page.eviction.last_access_epoch, CacheStore::kSupersededAccessEpoch);
+    EXPECT_TRUE(page.IsIdleSessionEntry());
+    EXPECT_FALSE(CacheStore::IsSupersededEntry(page));
+
+    CacheEvictor::EvictedSegment segment;
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
+        coordinator, 0, *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, Key(tail.hash.ToString(), 0)),
+        &CacheEvictor::DeviceEvictionStats::admission, &segment));
+    EXPECT_TRUE(segment.members.empty()) << "the superseded input is dropped";
+    EXPECT_EQ(coordinator.DeviceEvictions().request_reclaim.blocks, 1u);
+    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
+        coordinator, 0, *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 0, Key(pages[1], 0)),
+        &CacheEvictor::DeviceEvictionStats::admission, &segment));
+    ASSERT_EQ(segment.members.size(), 1u) << "the idle session's page is written back";
+    EXPECT_EQ(segment.members[0].key, Key(pages[1], 0));
+    EXPECT_EQ(coordinator.DeviceEvictions().admission.blocks, 1u);
+    coordinator.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
+}
+
 // A restore whose only victim is a superseded tail adds a record that stays
 // empty, and erases it before it returns. An admission later in the same
 // plan then records the one segment the drain takes, dated by its newest

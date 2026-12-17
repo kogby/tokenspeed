@@ -75,8 +75,12 @@ The mode is a client policy (`residency.py`):
 - `oracle`: knows each wait's length; demotes, then warms the cache
   `--warm-lead-s` before the wait ends.
 
-Demotion uses `DemoteCacheGroupsReqInput`. It lowers the LRU rank of the
-group's idle cached blocks and never discards anything. It is therefore softer
+Demotion uses `DemoteCacheGroupsReqInput` with `ended = false`. It lowers the
+LRU rank of the group's idle cached blocks and never discards anything: an
+eviction writes them back and cleaning writes them to Disk like any other
+block. Upstream TokenSpeed drops them instead; the engine bundles this
+branch's scheduler, which keeps them (`docs/design/cache-concepts.md`, session
+demotion). It is therefore softer
 than the study's Tool-aware policy, which refused to take a slot from a read,
 edit or plan agent; here such an agent is only not moved ahead in the
 eviction order.

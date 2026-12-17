@@ -633,51 +633,68 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
 
 // A session's demotion (DemoteSessions) dates the session's entries back to
 // the demoted epoch without marking them demoted, so with demotion on they
-// keep the rules they have with it off: a finish queues them for the Host, an
-// admission that evicts one counts it as the request's reclaim, as it does a
-// superseded input, and a stranded suffix is written back. They still do once
-// the session's next request has made the session current again, which leaves
-// their dates as they are.
-TEST_F(CheckpointDemotionWriteBackTest, ASessionsDemotedEntriesKeepTheirOwnRules) {
+// keep the rules they have with it off. An idle session's (ended = false)
+// leave first but are kept: a finish queues them for the Host and an
+// admission that evicts one writes it back. An ended session's are dropped: a
+// finish queues none, and an admission that evicts one counts it as the
+// request's reclaim, as it does a superseded input. A stranded suffix is
+// written back either way. All of this still holds once the session's next
+// request has made it current again (or, once ended, started a new one),
+// which leaves their dates as they are.
+TEST_F(CheckpointDemotionWriteBackTest, ASessionsDemotedEntriesAreKeptUntilItEnds) {
     const auto location_of = [&](const CacheKey& key) {
         return *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, key.group_id, key);
     };
     for (const bool demotion : {false, true}) {
-        for (const bool resumed : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "demotion=" << demotion << " resumed=" << resumed);
-            coordinator_.SetCheckpointDemotion(demotion);
-            const std::vector<std::string> shorter = PublishInSession(MakeTokens(8), "s");
-            const std::vector<std::string> longer = PublishInSession(MakeTokens(16), "s");
-            ASSERT_EQ(coordinator_.DemoteSession("s", /*ended=*/false), 6u) << "four pages and two checkpoints";
-            if (resumed) {
-                PublishInSession(MakeTokens(4, 500), "s");
-            }
-            const CacheKey shorter_checkpoint = Key(shorter[1], kState);
-            const CacheKey longer_checkpoint = Key(longer[3], kState);
-            ASSERT_EQ(coordinator_.GroupPrefixIndex(kState)
-                          .Inspect(device_, shorter_checkpoint)
-                          ->metadata.eviction.last_access_epoch,
-                      CacheStore::kDemotedAccessEpoch);
-            coordinator_.Host().QueueCachedBlocksForStore(shorter);
-            EXPECT_EQ(coordinator_.Host().TakePendingStores().size(), 3u) << "the two pages and the checkpoint";
+        for (const bool ended : {false, true}) {
+            for (const bool resumed : {false, true}) {
+                SCOPED_TRACE(testing::Message()
+                             << "demotion=" << demotion << " ended=" << ended << " resumed=" << resumed);
+                coordinator_.SetCheckpointDemotion(demotion);
+                const std::vector<std::string> shorter = PublishInSession(MakeTokens(8), "s");
+                const std::vector<std::string> longer = PublishInSession(MakeTokens(16), "s");
+                ASSERT_EQ(coordinator_.DemoteSession("s", ended), 6u) << "four pages and two checkpoints";
+                if (resumed) {
+                    PublishInSession(MakeTokens(4, 500), "s");
+                }
+                const CacheKey shorter_checkpoint = Key(shorter[1], kState);
+                const CacheKey longer_checkpoint = Key(longer[3], kState);
+                const PrefixCacheIndex::CachedBlockMetadata metadata =
+                    coordinator_.GroupPrefixIndex(kState).Inspect(device_, longer_checkpoint)->metadata;
+                ASSERT_EQ(metadata.eviction.last_access_epoch, CacheStore::kDemotedAccessEpoch);
+                EXPECT_TRUE(metadata.session_demoted);
+                EXPECT_EQ(metadata.IsIdleSessionEntry(), !ended);
+                EXPECT_EQ(CacheStore::IsSupersededEntry(metadata), ended);
+                coordinator_.Host().QueueCachedBlocksForStore(shorter);
+                EXPECT_EQ(coordinator_.Host().TakePendingStores().size(), ended ? 0u : 3u)
+                    << "the two pages and the checkpoint, unless the session ended";
 
-            const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
-            CacheEvictor::EvictedSegment segment;
-            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(coordinator_, kState, location_of(longer_checkpoint),
-                                                                   &CacheEvictor::DeviceEvictionStats::admission,
-                                                                   &segment));
-            EXPECT_TRUE(segment.members.empty());
-            const CacheEvictor::DeviceEvictionStats& after = coordinator_.DeviceEvictions();
-            EXPECT_EQ(after.request_reclaim.blocks - before.request_reclaim.blocks, 1u);
-            EXPECT_EQ(after.admission.blocks, before.admission.blocks);
-            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
-                coordinator_, kState, location_of(shorter_checkpoint),
-                &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
-            ASSERT_EQ(segment.members.size(), 1u) << "the stranded suffix is written back";
-            EXPECT_EQ(segment.members[0].key, shorter_checkpoint);
-            EXPECT_EQ(coordinator_.DemotedEntriesNotWrittenBack(), 0u);
-            coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
-            ASSERT_TRUE(ClearRound());
+                const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
+                CacheEvictor::EvictedSegment segment;
+                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
+                    coordinator_, kState, location_of(longer_checkpoint), &CacheEvictor::DeviceEvictionStats::admission,
+                    &segment));
+                const CacheEvictor::DeviceEvictionStats& after = coordinator_.DeviceEvictions();
+                if (ended) {
+                    EXPECT_TRUE(segment.members.empty());
+                    EXPECT_EQ(after.request_reclaim.blocks - before.request_reclaim.blocks, 1u);
+                    EXPECT_EQ(after.admission.blocks, before.admission.blocks);
+                } else {
+                    ASSERT_EQ(segment.members.size(), 1u) << "an idle session's checkpoint is written back";
+                    EXPECT_EQ(segment.members[0].key, longer_checkpoint);
+                    EXPECT_TRUE(segment.members[0].metadata.IsIdleSessionEntry());
+                    EXPECT_EQ(after.request_reclaim.blocks, before.request_reclaim.blocks);
+                    EXPECT_EQ(after.admission.blocks - before.admission.blocks, 1u);
+                }
+                ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
+                    coordinator_, kState, location_of(shorter_checkpoint),
+                    &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
+                ASSERT_EQ(segment.members.size(), ended ? 1u : 2u) << "the stranded suffix is written back";
+                EXPECT_EQ(segment.members.back().key, shorter_checkpoint);
+                EXPECT_EQ(coordinator_.DemotedEntriesNotWrittenBack(), 0u);
+                coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
+                ASSERT_TRUE(ClearRound());
+            }
         }
     }
 }

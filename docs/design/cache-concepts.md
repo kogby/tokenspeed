@@ -1852,7 +1852,9 @@ Its responsibilities:
   which also drops what a cap or the loss of every checkpoint boundary under
   it made dead meanwhile).
   A superseded input (above) an admission or a restore evicts is dropped, as
-  the reclaim of the request that superseded it.
+  the reclaim of the request that superseded it, and so is an ended session's
+  block; an idle session's block at the same epoch is written back
+  (`CacheStore::IsSupersededEntry`, session demotion below).
   Write-through's publication and finish stores and L3 prefetches take Host
   blocks one by one (`AcquireHostBlocks`), a retraction image's leg by the
   plan `SplitRetractionImage` made (`AcquireHostBoundaries`; under the
@@ -3799,6 +3801,19 @@ complete normally. Reusing an ended ID creates a new owner generation. The
 returned demotion count includes only blocks whose LRU epoch actually changed.
 Already-demoted blocks are not counted again unless later access promotes them.
 
+What happens to demoted blocks afterwards depends on `ended`. An idle owner's
+blocks (`ended = false`) leave the Device first under pressure, but under the
+write-back policy an eviction writes them back to the Host like any other
+block, and the Disk tier cleans them, so the owner's next request can still hit
+them on a lower tier. Blocks a request still held at the demotion keep their
+epoch and follow the same rules. A block the demotion, or a touch under the
+demoted owner, held at epoch 0 carries
+`CachedBlockMetadata::session_demoted`, which tells it apart from a superseded
+input at the same epoch; a touch under a current owner clears it. An ended
+owner's blocks are dropped instead: an eviction does not write them back and
+the Disk tier does not clean them. The GDS eviction policy keeps its own rule
+and drops both (`gds_tiered.cpp`).
+
 An independent set of requests may additionally carry `cache_group_id`. When
 nonempty, it owns the request's cached prefixes instead of `cache_session_id`;
 the session still identifies only its own request lifecycle. Cache group and
@@ -3830,9 +3845,9 @@ nonempty, else its session; a request with neither is refused. When the
 owner's last running request ends, the engine applies the `ended = false` hint
 to it after that request's delay, unless a new request of the owner arrives
 first, which cancels it (`ts-control/src/cache_demotion.rs`). Like the explicit
-calls, it lowers recency and moves no data: a demoted block leaves the Device
-first under pressure and then follows the tier's ordinary write-back. The
-deadline reads the rank's own clock, so only an engine whose scheduler replica
+calls, it moves no data by itself: the owner's blocks leave the Device first
+under pressure and are then written back and cleaned like any other block, as
+for `ended = false` above. The deadline reads the rank's own clock, so only an engine whose scheduler replica
 has one member admits the field; mirrored schedulers would apply it in
 different rounds and diverge.
 

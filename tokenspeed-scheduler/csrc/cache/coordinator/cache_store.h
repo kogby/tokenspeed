@@ -88,6 +88,16 @@ public:
     // (CacheCoordinator::MarkSupersededStateInput) date entries to it as well; only a demotion
     // marks an entry demoted (PrefixCacheIndex::CachedBlockMetadata::demoted).
     static constexpr std::uint64_t kDemotedAccessEpoch{0};
+    // An entry at this epoch that is dropped rather than written back or
+    // cleaned to the Disk: a superseded input, or the entry of an owner whose
+    // demotion ended it. An idle owner's entry
+    // (PrefixCacheIndex::CachedBlockMetadata::IsIdleSessionEntry) shares the
+    // epoch, so it leaves first, but it is kept like any other entry. Whether
+    // a demotion marked the entry (CachedBlockMetadata::demoted) is asked
+    // separately.
+    static bool IsSupersededEntry(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
+        return metadata.eviction.last_access_epoch == kSupersededAccessEpoch && !metadata.IsIdleSessionEntry();
+    }
 
     // Registers every group with each pool. groups[i] must have id i.
     // write_back_evictions configures the boundary tree to queue dead-node

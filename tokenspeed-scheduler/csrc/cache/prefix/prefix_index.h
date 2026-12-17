@@ -228,6 +228,19 @@ public:
         // session's demotion (DemoteSessions) and a superseded input date an
         // entry back too, but never set this.
         bool demoted{false};
+        // Its owner's demotion (DemoteSessions) holds the entry at epoch 0:
+        // the demotion dated it there, or it was touched or published while
+        // its owner stayed demoted. A touch under a current owner, or none,
+        // clears it; that tells an idle owner's entry from a superseded input
+        // at the same epoch, which its own request's finish marks.
+        bool session_demoted{false};
+
+        // An idle owner's entry: its owner was demoted without ending
+        // (DemoteSessions with ended = false). It leaves first, but an
+        // eviction writes it back and the Disk tier cleans it like any other
+        // entry, where an ended owner's entry or a superseded input is
+        // dropped (CacheStore::IsSupersededEntry).
+        bool IsIdleSessionEntry() const { return session_demoted && session && !session->ended; }
     };
 
     // Non-owning traversal state, bound on first use to one index/pool. The
@@ -463,7 +476,8 @@ public:
         ++cache_index.membership;
         CacheEntry& entry = *entry_it;
         entry.block_ref = block_ref;
-        entry.last_access_epoch = session && session->demoted ? 0 : access_epoch;
+        entry.session_demoted = session && session->demoted;
+        entry.last_access_epoch = entry.session_demoted ? 0 : access_epoch;
         entry.logical_block_index = logical_block_index;
         entry.boundary_kind = boundary_kind;
         entry.max_access_epoch = access_epoch;
@@ -1427,6 +1441,8 @@ private:
         bool was_acquired{false};
         // See CachedBlockMetadata::demoted.
         bool demoted{false};
+        // See CachedBlockMetadata::session_demoted.
+        bool session_demoted{false};
         // See CachedBlockMetadata::max_access_epoch.
         std::uint64_t max_access_epoch{0};
         SuspendableOrderRegistration available_order;
@@ -1575,6 +1591,7 @@ private:
             .max_access_epoch = cache_entry.max_access_epoch,
             .session = cache_entry.session,
             .demoted = cache_entry.demoted,
+            .session_demoted = cache_entry.session_demoted,
         };
     }
     static EvictionMetadata evictionMetadataOf(const CacheEntry& cache_entry) noexcept {
@@ -1621,7 +1638,10 @@ private:
                 }
             }
         }
-        if (entry_it->session && entry_it->session->demoted) access_epoch = 0;
+        // A demoted owner holds its entries at epoch 0; a touch under a
+        // current owner, or none, ends that (CachedBlockMetadata::session_demoted).
+        entry_it->session_demoted = entry_it->session && entry_it->session->demoted;
+        if (entry_it->session_demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry_it->last_access_epoch;
         if (previous_epoch == access_epoch) {
             return;

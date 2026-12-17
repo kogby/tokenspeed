@@ -287,7 +287,8 @@ public:
     // `reason` (the DeviceEvictionStats field of what started the eviction;
     // eviction order and cascades never depend on it); the entry's hold on its
     // tree node goes with it. It returns the entry that left the index,
-    // nullopt when it is pinned or gone. A superseded input (MarkSupersededStateInput) an
+    // nullopt when it is pinned or gone. A superseded input (MarkSupersededStateInput)
+    // or an ended session's entry (CacheStore::IsSupersededEntry) an
     // admission, rotation, restore or compaction evicts counts as
     // request_reclaim and is never recorded; a demoted entry
     // (SetCheckpointDemotion) is never recorded either, whatever evicts it,

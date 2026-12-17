@@ -67,8 +67,12 @@ std::int32_t HostCleanReserveTargetParents(const CacheStore& store, const BlockP
     return static_cast<std::int32_t>(std::min<std::int64_t>(host_pool.NumLcmBlocks(), by_credits));
 }
 
+// A demoted entry and an ended session's entry are dropped rather than
+// cleaned; an idle session's (ended = false) is cleaned like any other entry.
+// A State entry at CacheStore::kSupersededAccessEpoch is asked separately
+// (CacheStore::IsSupersededEntry).
 bool MetadataIsCleanable(const PrefixCacheIndex::CachedBlockMetadata& metadata) {
-    return !metadata.demoted && !(metadata.session && metadata.session->demoted);
+    return !metadata.demoted && !(metadata.session && metadata.session->demoted && metadata.session->ended);
 }
 
 constexpr std::uint32_t kMaxConsecutiveWriteFailures = 3;
@@ -776,7 +780,7 @@ void DiskTransferManager::StartCleaning() {
         const auto device_cleanable = [&](std::size_t g, const CacheKey& key, bool is_state) -> bool {
             const auto dev_entry = store.Groups()[g].Index().Inspect(store.DevicePool(), key);
             if (!dev_entry || !MetadataIsCleanable(dev_entry->metadata)) return false;
-            if (is_state && dev_entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
+            if (is_state && CacheStore::IsSupersededEntry(dev_entry->metadata)) {
                 return false;
             }
             return true;
@@ -796,7 +800,7 @@ void DiskTransferManager::StartCleaning() {
             if (!host_entry || !MetadataIsCleanable(host_entry->metadata)) {
                 return HdStatus::kBad;
             }
-            if (is_state && host_entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
+            if (is_state && CacheStore::IsSupersededEntry(host_entry->metadata)) {
                 return HdStatus::kBad;
             }
             return HdStatus::kHostDirty;
@@ -1220,7 +1224,7 @@ void DiskTransferManager::StartCleaning() {
                     if (store.Groups()[sg].Index().Contains(*disk_pool, skey)) continue;
                     const auto dev_entry = store.Groups()[sg].Index().Inspect(store.DevicePool(), skey);
                     if (!dev_entry || !MetadataIsCleanable(dev_entry->metadata) ||
-                        dev_entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
+                        CacheStore::IsSupersededEntry(dev_entry->metadata)) {
                         return false;
                     }
                     if (!disk_checkpoint && !admits_entry(dev_entry->metadata, skey, n)) {
@@ -1435,7 +1439,7 @@ void DiskTransferManager::StartCleaning() {
                             any_dirty = true;
                             if (sentry->pinned || writing.contains(skey) || store.PendingHostKeys().contains(skey) ||
                                 store.HasReservedHostKey(skey) || !MetadataIsCleanable(sentry->metadata) ||
-                                sentry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
+                                CacheStore::IsSupersededEntry(sentry->metadata)) {
                                 any_uncleanable = true;
                             } else if (!admits_entry(sentry->metadata, skey, *node)) {
                                 all_dirty_admitted = false;
@@ -1967,8 +1971,7 @@ bool DiskTransferManager::deviceCleanable(const CacheKey& key) const {
     const auto& store = coordinator_.Store();
     const auto entry = store.Groups()[key.group_id].Index().Inspect(store.DevicePool(), key);
     if (!entry || !MetadataIsCleanable(entry->metadata)) return false;
-    if (store.GroupIsState(key.group_id) &&
-        entry->metadata.eviction.last_access_epoch == CacheStore::kSupersededAccessEpoch) {
+    if (store.GroupIsState(key.group_id) && CacheStore::IsSupersededEntry(entry->metadata)) {
         return false;
     }
     return true;
