@@ -119,7 +119,9 @@ should stay small (`--host-l2-gb`).
    engine arguments without the model, the tier flags, `--max-total-tokens` or
    the metrics flags, which the tools add, and the environment the engine
    starts with, such as kernel overrides. `configs/gb10_qwen38_27b.json`
-   serves Qwen3.8-27B BF16 on GB10. `--max-model-len` must cover `--context`.
+   serves Qwen3.8-27B BF16 on GB10 without prefill CUDA graphs: on its unified
+   memory they held about 5 GiB and did not speed up a 128K-token prefill.
+   `--max-model-len` must cover `--context`.
 3. For the `disk` tier, choose a directory on a local NVMe file system that
    supports O_DIRECT (ext4 or XFS), and a write budget for the drive.
 4. Fit the tools' costs once, on an otherwise idle machine; every run replays

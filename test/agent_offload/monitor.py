@@ -39,6 +39,7 @@ import csv
 from collections.abc import Awaitable
 from pathlib import Path
 from test.agent_offload.events import EngineLoad, EventLog
+from test.agent_offload.meminfo import mem_available_bytes
 from test.agent_offload.metrics import DISK_IO_BYTES, KV_RESIDENT_USAGE, metric_total
 from typing import Protocol, TypeVar
 
@@ -67,17 +68,6 @@ class MonitoredEngine(Protocol):
     def load(self) -> EngineLoad: ...
 
     async def metrics(self) -> dict[str, float]: ...
-
-
-def mem_available_bytes(meminfo: str) -> int:
-    """``MemAvailable`` from the text of ``/proc/meminfo``, in bytes."""
-    for line in meminfo.splitlines():
-        if line.startswith("MemAvailable:"):
-            _, value, unit = line.split()
-            if unit != "kB":
-                raise ValueError(f"unexpected MemAvailable unit {unit!r}")
-            return int(value) * 1024
-    raise ValueError("no MemAvailable line in /proc/meminfo")
 
 
 class MemoryMonitor:

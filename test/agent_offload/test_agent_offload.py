@@ -30,11 +30,14 @@ without a GPU.
 
 import asyncio
 import json
+import subprocess
+import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
 from test.agent_offload.aggregate import load_runs, long_table, markdown_tables
 from test.agent_offload.events import EngineLoad, EventLog, Generation
+from test.agent_offload.meminfo import mem_available_bytes
 from test.agent_offload.metrics import (
     DISK_IO_BYTES,
     metric_deltas,
@@ -45,7 +48,6 @@ from test.agent_offload.metrics import (
 from test.agent_offload.monitor import (
     MemoryFloorReached,
     MemoryMonitor,
-    mem_available_bytes,
     run_watched,
     summarize_timeline,
 )
@@ -630,6 +632,18 @@ def test_mem_available_reads_proc_meminfo():
     assert mem_available_bytes("MemTotal: 10 kB\nMemAvailable:  2048 kB\n") == 2 << 20
     with pytest.raises(ValueError):
         mem_available_bytes("MemTotal: 10 kB\n")
+
+
+def test_the_host_tools_run_without_third_party_packages():
+    # sweep.py and reset_env.py run on the host as root, where only the
+    # standard library is installed: importing them must not need pandas.
+    repo_root = Path(__file__).resolve().parents[2]
+    blocked = "import sys; [sys.modules.__setitem__(m, None) for m in ('pandas', 'numpy', 'duckdb')]"
+    subprocess.run(
+        [sys.executable, "-c", f"{blocked}; import test.agent_offload.sweep"],
+        cwd=repo_root,
+        check=True,
+    )
 
 
 def test_the_monitor_records_the_timeline_while_the_run_goes(tmp_path):

@@ -59,7 +59,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
-from test.agent_offload.monitor import mem_available_bytes
+from test.agent_offload.meminfo import mem_available_bytes
 
 RUN_LABEL = "agent-offload.run"
 DISK_ROOT_MARKER = ".agent-offload-disk-root"

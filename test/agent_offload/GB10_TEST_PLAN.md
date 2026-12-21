@@ -76,7 +76,7 @@ Device 上沒有分開的 State pool，KV 和 State 共用同一塊空間。每�
 
 ## 5. Workload：cache 總量超過整台機器
 
-- **引擎參數**：`--language-model-only --attention-backend triton --max-model-len 131072 --max-num-seqs <seats>`，KV 用 BF16，不開 speculative decoding，加上 E0 決定的 kernel override。
+- **引擎參數**：`--language-model-only --attention-backend triton --max-model-len 131072 --max-num-seqs <seats>`，KV 用 BF16，不開 speculative decoding，關掉 prefill CUDA graph（`--disable-prefill-graph`，見 E0 結果）。kernel 都用預設，不需要 override。
 - **每個 agent 的起點**：先帶 96K tokens 的初始 context，模擬已經讀進大量程式碼的 coding agent。之後照 TraceLab 的步驟累加：每步新 input 最多 2048、output 最多 256，tool 和等人上限都是 120 s。context 上限 128K，超過就 compaction。
 - **agent 數 N = 2、4、8、12、16**，**seats = min(4, N)**：同時最多 4 個 agent 在做 model step。4 × 128K = 524K tokens，Device arena 放得下，正在跑的 request 不會被 abort。
 
@@ -146,6 +146,13 @@ cargo run --release -p tokenspeed-disk --example disk_bench -- <NVME>/ts-disk/b 
 8. 量一次 tool 成本，存成 `/work/results/tool_costs.json`（`python -m test.agent_offload.tools --toolbox-dir /tmp/agent-tools --repeats 3 --output /work/results/tool_costs.json`）。E4 的 90 個 run 都用這一份。
 
 **Gate G0：** 128K 的 request 跑得完，而且 `MemAvailable` 還在 8 GB 以上。失敗的話，退到初始 64K、上限 96K。這樣壓力會變小：N=12 只超出 1.1 倍，N=16 超出 1.5 倍。
+
+**E0 結果**
+
+- kernel：head_dim 256 的 Triton prefill tile 需要 114,688 B shared memory，超過 sm_121 每個 block 可用的 101,376 B，引擎 warmup 就失敗。已修：tile 改依每個 block 可用的 shared memory（含 opt-in）來選。其他 kernel 用預設都能跑，config 的 `env` 維持空的。
+- 讓引擎自己算 pool：arena 830,720 個 slot，但 pool 定好之後才擷取 prefill CUDA graph，`MemAvailable` 掉到 2.7 GiB。prefill graph 約占 5 GiB，128K prefill 卻沒有變快（225 s 和 224.5 s），所以 config 關掉 prefill graph，起機也從約 12 分鐘縮到約 5.5 分鐘。
+- 固定 `--kv-tokens 580000`（pool 579,840 tokens），disk tier、Host L2 12 GB：起機後 `MemAvailable` 11.5 GiB，128K request 期間最低 9.2 GiB，G0 通過。這還沒算 tool：每個同時在跑的 pandas tool 最多約 0.8 GiB，N 大時要看 pilot 的記憶體時間線。pool 每 10K tokens 約 0.61 GiB。
+- 引擎最多收 131,071 tokens 的 prompt，所以 128K 測試送 131,056 tokens 再 decode 16 個。128K prefill 224.5 s（約 583 tok/s，也就是一次重算的代價）；decode 短 context 4.46 tok/s，128K 時 3.79 tok/s。
 
 ### E2：正確性 gates（引擎修正之後）
 
