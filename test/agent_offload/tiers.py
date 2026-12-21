@@ -41,10 +41,35 @@ Host memory unseen.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 TIERS = ("none", "host", "disk")
+
+
+@dataclass(frozen=True, slots=True)
+class EngineConfig:
+    """A deployment's own engine arguments and the environment its processes
+    start with (``configs/*.json``)."""
+
+    args: list[str]
+    # Over the harness's environment, such as kernel overrides
+    # (``TOKENSPEED_KERNEL_OVERRIDE_*``).
+    env: dict[str, str]
+
+
+def load_engine_config(path: Path) -> EngineConfig:
+    """Read ``{"args": [...], "env": {...}}``; both keys are required."""
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or set(data) != {"args", "env"}:
+        raise ValueError(f"{path}: an engine config has exactly args and env")
+    args, env = data["args"], data["env"]
+    if not all(isinstance(arg, str) for arg in args):
+        raise ValueError(f"{path}: args must be strings")
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+        raise ValueError(f"{path}: env must map strings to strings")
+    return EngineConfig(args=list(args), env=dict(env))
 
 
 @dataclass(frozen=True, slots=True)

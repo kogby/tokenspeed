@@ -196,9 +196,10 @@ async def replay(
     seats: int | None,
     tau_s: float,
     warm_lead_s: float,
+    log: EventLog,
 ) -> pd.DataFrame:
-    """Run one agent per entry of ``per_agent``; the event log."""
-    log = EventLog()
+    """Run one agent per entry of ``per_agent``, recording into ``log``; the
+    event log."""
     residency = Residency(
         engine, mode=mode, seats=seats, tau_s=tau_s, warm_lead_s=warm_lead_s, log=log
     )
@@ -245,6 +246,8 @@ def summarize(log: pd.DataFrame) -> dict:
         "requests": len(requests),
         "makespan_s": makespan_s,
         "throughput_rpm": len(requests) / makespan_s * 60,
+        # Output tokens of every agent per second of the run.
+        "throughput_tok_s": float(model.completion_tokens.sum() / makespan_s),
         "request_p50_s": float(durations.median()),
         "request_p95_s": float(durations.quantile(0.95)),
         "ttft_p50_s": float(ttft.median()),
@@ -258,6 +261,9 @@ def summarize(log: pd.DataFrame) -> dict:
         "seat_wait_s": seconds("seat_wait"),
         "demotes": count("demote"),
         "demoted_blocks": int(hints.blocks.sum()) if len(hints) else 0,
+        # Next requests held until their agent's demotion was answered.
+        "demote_order_waits": count("demote_order_wait"),
+        "demote_order_wait_s": seconds("demote_order_wait"),
         "warms": count("warm"),
         "all_tokens_decoded": bool((model.completion_tokens == model.out_tokens).all()),
     }

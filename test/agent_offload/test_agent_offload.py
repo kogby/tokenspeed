@@ -29,26 +29,58 @@ without a GPU.
 """
 
 import asyncio
+import json
 import time
 from collections import OrderedDict
 from pathlib import Path
-from test.agent_offload.events import EventLog, Generation
+from test.agent_offload.aggregate import load_runs, long_table, markdown_tables
+from test.agent_offload.events import EngineLoad, EventLog, Generation
 from test.agent_offload.metrics import (
-    flat_name,
+    DISK_IO_BYTES,
     metric_deltas,
+    metric_total,
     parse_metrics,
     stall_ms,
 )
+from test.agent_offload.monitor import (
+    MemoryFloorReached,
+    MemoryMonitor,
+    mem_available_bytes,
+    run_watched,
+    summarize_timeline,
+)
 from test.agent_offload.replay import replay, summarize
+from test.agent_offload.reset_env import (
+    DISK_ROOT_MARKER,
+    ResetFailed,
+    clear_disk_tier,
+    gpu_cooled,
+    memory_settled,
+    parse_gpu_query,
+    wait_until,
+)
 from test.agent_offload.residency import Residency, cache_group, demote_delay
-from test.agent_offload.tiers import TierSizes, engine_args, tier_args
-from test.agent_offload.tools import Toolbox
+from test.agent_offload.sweep import (
+    docker_command,
+    load_config,
+    round_order,
+    round_runs,
+    run_status,
+)
+from test.agent_offload.tiers import (
+    TierSizes,
+    engine_args,
+    load_engine_config,
+    tier_args,
+)
+from test.agent_offload.tools import Cost, Toolbox, load_costs, save_costs
 from test.agent_offload.tracelab import steps_from_rounds
 from test.agent_offload.workload import (
     Request,
     Shape,
     Step,
     build_requests,
+    check_fits,
     request_gaps,
 )
 
@@ -299,6 +331,7 @@ def test_replay_serves_each_agents_context_from_the_prefix_cache():
             seats=2,
             tau_s=0.05,
             warm_lead_s=0.01,
+            log=EventLog(),
         )
         return engine, summarize(log)
 
@@ -336,6 +369,7 @@ def test_engine_tool_mode_asks_the_engine_to_time_each_wait():
             seats=None,
             tau_s=0.05,
             warm_lead_s=0.01,
+            log=EventLog(),
         )
         return engine, summarize(log)
 
@@ -384,11 +418,15 @@ def test_summarize_counts_what_the_cache_did_not_serve():
             completion_tokens=11,
         ),
         dict(agent=1, kind="demote", blocks=4, t0=3.0, t1=3.1),
+        dict(agent=1, kind="demote_order_wait", t0=3.1, t1=3.4),
         dict(agent=1, kind="request", t0=0.0, t1=6.0),
     ]
     s = summarize(pd.DataFrame(rows))
     assert s["requests"] == 2 and s["makespan_s"] == 6.0
     assert s["throughput_rpm"] == pytest.approx(20.0)
+    assert s["throughput_tok_s"] == pytest.approx(22 / 6.0)
+    assert s["demote_order_waits"] == 1
+    assert s["demote_order_wait_s"] == pytest.approx(0.3)
     assert s["prefill_tokens"] == 70 and s["cached_tokens"] == 80
     assert s["decode_tok_s"] == pytest.approx(20 / 2.0)
     assert s["seat_wait_s"] == pytest.approx(1.0)
@@ -474,10 +512,21 @@ def test_metric_samples_and_their_growth():
         'tokenspeed:disk_io_bytes_total{direction="read"}': 4096.0,
         'tokenspeed:disk_io_bytes_total{direction="write"}': 8192.0,
     }
-    assert (
-        flat_name('tokenspeed:disk_io_bytes_total{direction="read"}')
-        == "disk_io_bytes_total.direction=read"
+
+
+def test_metric_total_matches_a_subset_of_the_labels():
+    # The engine labels Disk samples with its rank as well as the direction.
+    rank = 'model_name="Qwen/Qwen3.8-27B",app_key="",dp_rank="0",tp_rank="0"'
+    samples = parse_metrics(
+        f'tokenspeed:disk_io_bytes_total{{{rank},direction="read"}} 4096\n'
+        f'tokenspeed:disk_io_bytes_total{{{rank},direction="write"}} 8192\n'
+        f'tokenspeed:disk_io_queued_bytes{{{rank},state="queued"}} 7\n'
     )
+    assert metric_total(samples, DISK_IO_BYTES, direction="read") == 4096.0
+    assert metric_total(samples, DISK_IO_BYTES) == 12288.0
+    # No such sample, as without a Disk tier: None, not zero.
+    assert metric_total(samples, DISK_IO_BYTES, direction="trim") is None
+    assert metric_total({}, DISK_IO_BYTES) is None
 
 
 def test_tier_layouts_select_their_cache_tiers():
@@ -508,3 +557,363 @@ def test_tier_layouts_select_their_cache_tiers():
     with pytest.raises(ValueError):
         TierSizes(None, None, None, None, None).validate({"disk"})
     TierSizes(None, None, None, None, None).validate({"none"})
+
+
+class SlowHints(Hints):
+    """Answers each demotion after ``delay_s``, as a busy engine would."""
+
+    def __init__(self, delay_s: float):
+        super().__init__()
+        self.delay_s = delay_s
+
+    async def demote(self, cache_group_ids: list[str], ended: bool) -> int:
+        await asyncio.sleep(self.delay_s)
+        return await super().demote(cache_group_ids, ended)
+
+
+def test_an_agents_next_request_waits_for_its_demotion_in_flight():
+    async def go():
+        engine = SlowHints(delay_s=0.2)
+        r = residency(engine, "tool", seats=None)
+        r.away(0, "web", 0.0, nothing)
+        await asyncio.sleep(0.01)  # the demotion is sent
+        t0 = time.monotonic()
+        await r.acquire(0, 0, 0)
+        back = time.monotonic()
+        await r.close()
+        return engine, r.log.frame(), back - t0
+
+    engine, log, waited_s = asyncio.run(go())
+    # The engine answered the demotion before the agent's next step began.
+    assert len(engine.calls) == 1 and waited_s >= 0.15
+    assert (log.kind == "demote_order_wait").sum() == 1
+
+
+def test_an_agent_back_before_its_demotion_is_sent_sends_none():
+    async def go():
+        engine = SlowHints(delay_s=0.2)
+        r = residency(engine, "tool", seats=None)
+        r.away(0, "web", 0.0, nothing)
+        t0 = time.monotonic()
+        await r.acquire(0, 0, 0)  # before the demotion task ran
+        back = time.monotonic()
+        await r.close()
+        return engine, back - t0
+
+    engine, waited_s = asyncio.run(go())
+    assert engine.calls == [] and waited_s < 0.1
+
+
+class MonitoredEngine:
+    """Reports a fixed load and these metric samples."""
+
+    def __init__(self, samples: dict[str, float]):
+        self.samples = samples
+
+    def load(self) -> EngineLoad:
+        return EngineLoad(
+            num_running=2, num_waiting=1, kv_active_pages=30, kv_total_pages=100
+        )
+
+    async def metrics(self) -> dict[str, float]:
+        return self.samples
+
+
+def meminfo(path: Path, available_kb: int) -> Path:
+    path.write_text(
+        f"MemTotal:       131072000 kB\nMemAvailable:   {available_kb} kB\n"
+    )
+    return path
+
+
+def test_mem_available_reads_proc_meminfo():
+    assert mem_available_bytes("MemTotal: 10 kB\nMemAvailable:  2048 kB\n") == 2 << 20
+    with pytest.raises(ValueError):
+        mem_available_bytes("MemTotal: 10 kB\n")
+
+
+def test_the_monitor_records_the_timeline_while_the_run_goes(tmp_path):
+    samples = parse_metrics(
+        'tokenspeed:kv_cache_resident_usage_perc{dp_rank="0"} 0.97\n'
+        'tokenspeed:disk_io_bytes_total{dp_rank="0",direction="write"} 8192\n'
+    )
+    monitor = MemoryMonitor(
+        MonitoredEngine(samples),
+        path=tmp_path / "memory.csv",
+        meminfo=meminfo(tmp_path / "meminfo", 40 << 20),
+        floor_bytes=8 << 30,
+        interval_s=0.01,
+        log=EventLog(),
+    )
+
+    async def work():
+        await asyncio.sleep(0.1)
+        return "done"
+
+    assert asyncio.run(run_watched(work(), monitor)) == "done"
+    timeline = pd.read_csv(tmp_path / "memory.csv")
+    assert len(timeline) >= 3
+    row = timeline.iloc[0]
+    assert row.mem_available_bytes == 40 << 30 and row.kv_active_pages == 30
+    assert row.disk_write_bytes == 8192 and row.kv_resident_usage == 0.97
+    summary = summarize_timeline(timeline)
+    assert summary["min_mem_available_gb"] == pytest.approx(40.0)
+    assert summary["peak_kv_resident_usage"] == pytest.approx(0.97)
+
+
+def test_the_watchdog_ends_a_run_under_the_memory_floor(tmp_path):
+    monitor = MemoryMonitor(
+        MonitoredEngine({}),
+        path=tmp_path / "memory.csv",
+        meminfo=meminfo(tmp_path / "meminfo", 4 << 20),
+        floor_bytes=8 << 30,
+        interval_s=0.01,
+        log=EventLog(),
+    )
+    cancelled = []
+
+    async def work():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    with pytest.raises(MemoryFloorReached):
+        asyncio.run(run_watched(work(), monitor))
+    assert cancelled == [True]
+    # The sample under the floor is on the timeline.
+    assert pd.read_csv(tmp_path / "memory.csv").mem_available_bytes.to_list() == [
+        4 << 30
+    ]
+
+
+def test_engine_configs_carry_arguments_and_environment(tmp_path):
+    path = tmp_path / "engine.json"
+    path.write_text(
+        '{"args": ["--max-num-seqs", "4"],'
+        ' "env": {"TOKENSPEED_KERNEL_OVERRIDE_CONV_CAUSAL_CONV1D_PREFILL": "triton"}}'
+    )
+    config = load_engine_config(path)
+    assert config.args == ["--max-num-seqs", "4"]
+    assert config.env == {
+        "TOKENSPEED_KERNEL_OVERRIDE_CONV_CAUSAL_CONV1D_PREFILL": "triton"
+    }
+    path.write_text('["--max-num-seqs", "4"]')
+    with pytest.raises(ValueError):
+        load_engine_config(path)
+
+
+def test_the_repository_engine_configs_load():
+    for path in (Path(__file__).parent / "configs").glob("gb10_*.json"):
+        load_engine_config(path)
+
+
+def test_saved_tool_costs_round_trip(tmp_path):
+    costs = {
+        "spin": Cost(0.02, 0.01),
+        "stream": Cost(0.1, 0.03),
+        "pandas-small": Cost(0.5, 0.4),
+    }
+    save_costs(costs, tmp_path / "costs.json")
+    assert load_costs(tmp_path / "costs.json") == costs
+    save_costs({"spin": Cost(0.02, 0.01)}, tmp_path / "partial.json")
+    with pytest.raises(ValueError, match="stream"):
+        load_costs(tmp_path / "partial.json")
+
+
+def fits(**overrides) -> None:
+    sizes = dict(
+        agents=16,
+        sampled_agents=16,
+        seats=4,
+        kv_tokens=580_000,
+        context=131_072,
+        initial_context=98_304,
+        max_out=256,
+    )
+    check_fits(**{**sizes, **overrides})
+
+
+def test_a_run_needs_room_for_every_seated_context():
+    fits()
+    with pytest.raises(ValueError, match="--kv-tokens"):
+        fits(kv_tokens=500_000)
+    with pytest.raises(ValueError, match="first step"):
+        fits(initial_context=131_000)
+    with pytest.raises(ValueError, match="--sampled-agents"):
+        fits(agents=17)
+
+
+def sweep_config(tmp_path: Path, **overrides):
+    data = json.loads(
+        (Path(__file__).parent / "configs" / "sweep_gb10_qwen38_27b.json").read_text()
+    )
+    data |= {
+        "model_dir": "/models/qwen",
+        "trace_db": "/data/trace.duckdb",
+        "tool_costs": "/data/costs.json",
+        "baseline": "/data/baseline.json",
+        "disk_root": "/nvme/agent-offload",
+        "cache_dir": "/work/cache",
+    }
+    data["run_args"] |= {"kv-tokens": 580000, "disk-write-mbps": 2000}
+    data |= overrides
+    path = tmp_path / "sweep.json"
+    path.write_text(json.dumps(data))
+    return load_config(path)
+
+
+def test_the_repository_sweep_config_must_be_filled_in():
+    with pytest.raises(ValueError, match="kv-tokens"):
+        load_config(Path(__file__).parent / "configs" / "sweep_gb10_qwen38_27b.json")
+
+
+def test_every_round_runs_each_setting_and_number_of_agents(tmp_path):
+    config = sweep_config(tmp_path)
+    runs = [run for k in range(1, config.rounds + 1) for run in round_runs(config, k)]
+    assert len(runs) == 6 * 5 * 3
+    assert len({run.name for run in runs}) == len(runs)
+    assert {(run.agents, run.seats) for run in runs} == {
+        (2, 2),
+        (4, 4),
+        (8, 4),
+        (12, 4),
+        (16, 4),
+    }
+
+
+def test_each_round_has_its_own_order_and_keeps_it(tmp_path):
+    config = sweep_config(tmp_path)
+    first = round_order(config, 1, tmp_path)
+    assert round_order(config, 1, tmp_path) == first
+    assert json.loads((tmp_path / "order_round1.json").read_text()) == [
+        run.name for run in first
+    ]
+    second = round_order(config, 2, tmp_path)
+    assert [r.name.rsplit("_", 1)[0] for r in second] != [
+        r.name.rsplit("_", 1)[0] for r in first
+    ]
+    assert sorted(r.name for r in first) == sorted(
+        r.name for r in round_runs(config, 1)
+    )
+
+
+def test_a_run_starts_in_a_fresh_container_with_its_setting(tmp_path):
+    config = sweep_config(tmp_path)
+    run = next(
+        r for r in round_runs(config, 2) if r.mode == "engine-tool" and r.agents == 8
+    )
+    cmd = docker_command(config, run, Path("/work/results/runs"))
+    assert cmd[:3] == ["docker", "run", "--rm"]
+    assert "/nvme/agent-offload/ts-disk:/ts-disk" in cmd
+    assert "/work/results/runs:/work/runs" in cmd
+    # Every run reuses the JIT caches the pilot warmed.
+    assert "/work/cache:/root/.cache" in cmd
+
+    def flag(name):
+        return cmd[cmd.index(name) + 1]
+
+    assert flag("--run") == "disk:engine-tool"
+    assert (flag("--agents"), flag("--seats"), flag("--sampled-agents")) == (
+        "8",
+        "4",
+        "16",
+    )
+    assert flag("--kv-tokens") == "580000"
+    assert flag("--output-dir") == "/work/runs/disk_engine-tool_N8_r2"
+    assert flag("--engine-config") == config.engine_config
+
+
+def test_run_status_reads_the_runs_status_file(tmp_path):
+    assert run_status(tmp_path) is None
+    (tmp_path / "status.json").write_text('{"status": "ok"}')
+    assert run_status(tmp_path) == "ok"
+
+
+def finished_run(runs_dir: Path, name: str, round_: int, warm: bool, **summary) -> None:
+    run_dir = runs_dir / name
+    run_dir.mkdir(parents=True)
+    (run_dir / "status.json").write_text('{"status": "ok"}')
+    (run_dir / "run.json").write_text(json.dumps({"round": round_}))
+    (run_dir / "env.json").write_text(json.dumps({"env_warm": warm}))
+    row = {"disk_write_bytes": None, "disk_read_bytes": None, **summary}
+    pd.DataFrame([row]).to_csv(run_dir / "summary.csv", index=False)
+
+
+def test_aggregate_tables_hold_each_cells_mean_and_spread(tmp_path):
+    for k, tok_s in enumerate((10.0, 12.0, 14.0), start=1):
+        finished_run(
+            tmp_path,
+            f"disk_tool_N16_r{k}",
+            k,
+            warm=k == 3,
+            tier="disk",
+            mode="tool",
+            agents=16,
+            throughput_tok_s=tok_s,
+            disk_write_bytes=2e9,
+            disk_read_bytes=1e9,
+        )
+    finished_run(
+        tmp_path,
+        "none_lru_N16_r1",
+        1,
+        warm=False,
+        tier="none",
+        mode="lru",
+        agents=16,
+        throughput_tok_s=5.0,
+    )
+    failed = tmp_path / "none_lru_N16_r2"
+    failed.mkdir()
+    (failed / "status.json").write_text('{"status": "failed"}')
+
+    table = long_table(load_runs(tmp_path)).set_index(["setting", "agents", "metric"])
+    tool = table.loc[("disk:tool", 16, "throughput_tok_s")]
+    assert (tool["mean"], tool.sd, tool.n, tool.warm_runs) == (12.0, 2.0, 3, 1)
+    assert table.loc[("disk:tool", 16, "disk_write_gb")]["mean"] == 2.0
+    # Without a Disk tier the run reported no Disk bytes, and no run has
+    # counted the eviction write-back wait yet.
+    assert table.loc[("none:lru", 16, "disk_read_gb")].n == 0
+    assert table.loc[("disk:tool", 16, "evict_writeback_wait_s")].n == 0
+
+    md = markdown_tables(table.reset_index())
+    assert "| `disk:tool` | 12 ± 2 |" in md
+    assert "| `none:lru` | 5 (n=1) |" in md
+    assert "| `disk:oracle` | — |" in md
+
+
+def test_the_reset_clears_only_a_marked_disk_root(tmp_path):
+    with pytest.raises(ResetFailed, match=DISK_ROOT_MARKER):
+        clear_disk_tier(tmp_path)
+    (tmp_path / DISK_ROOT_MARKER).write_text("")
+    (tmp_path / "ts-disk" / "shard").mkdir(parents=True)
+    (tmp_path / "ts-disk" / "shard" / "blocks").write_bytes(b"x" * 16)
+    tier_dir = clear_disk_tier(tmp_path)
+    assert tier_dir == tmp_path / "ts-disk" and list(tier_dir.iterdir()) == []
+    assert (tmp_path / DISK_ROOT_MARKER).exists()
+
+
+def test_the_reset_compares_against_the_baseline():
+    gib = 1 << 30
+    assert memory_settled(100 * gib, 101 * gib)
+    assert not memory_settled(98 * gib, 101 * gib)
+    assert gpu_cooled(44.0, 40.0) and not gpu_cooled(46.0, 40.0)
+    assert parse_gpu_query("41, 2418\n") == {
+        "gpu_temp_c": 41.0,
+        "gpu_sm_clock_mhz": 2418.0,
+    }
+    with pytest.raises(ResetFailed):
+        parse_gpu_query("41, 2418\n42, 2418\n")
+
+
+def test_wait_until_gives_up_after_its_timeout():
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    checks = iter([False, False, True])
+    assert wait_until(lambda: next(checks), 10.0, 1.0, lambda: now[0], sleep)
+    assert not wait_until(lambda: False, 3.0, 1.0, lambda: now[0], sleep)

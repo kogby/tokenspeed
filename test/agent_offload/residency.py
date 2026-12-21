@@ -55,6 +55,15 @@ The modes:
   with a one-token request, which brings it back to Device.
 
 Every mode ends an agent's cache group when the agent leaves.
+
+A demotion the client sends travels apart from the agent's requests, so an
+agent whose wait ends at once could reach the engine first. The engine
+applies a demotion whether or not the owner runs, and only the owner's next
+admission lifts it (``SessionRegistry::demote``), so a late one would leave
+the agent's cache demoted while it runs, and the blocks its request
+publishes too. The agent's next request, and the oracle's warming request,
+therefore wait for its demotion in flight to be answered
+(``demote_order_wait`` in the log).
 """
 
 from __future__ import annotations
@@ -153,6 +162,8 @@ class Residency:
         # Agents away whose cache was demoted.
         self.demoted: set[int] = set()
         self.timers: dict[int, list[asyncio.TimerHandle]] = {}
+        # Each agent's demotion sent from here and not yet answered.
+        self.demoting: dict[int, asyncio.Task] = {}
         self.tasks: set[asyncio.Task] = set()
         self.failure: BaseException | None = None
 
@@ -160,6 +171,7 @@ class Residency:
         """Wait for a seat for the agent's next model step."""
         self._raise_failure()
         self._back(agent)
+        await self._demotion_answered(agent)
         if self.seats is None or agent in self.seated:
             return
         t0 = self.log.now()
@@ -198,10 +210,10 @@ class Residency:
         delay = demote_delay(self.mode, category, duration_s, self.tau_s)
         if delay is None:
             return
-        self._after(agent, delay, lambda: self._demote(agent, category))
+        self._after(agent, delay, lambda: self._start_demotion(agent, category))
         warm_at = duration_s - self.warm_lead_s
         if self.mode == "oracle" and warm_at > delay:
-            self._after(agent, warm_at, lambda: self._warm(agent, warm))
+            self._after(agent, warm_at, lambda: self._spawn(self._warm(agent, warm)))
 
     def leave(self, agent: int) -> None:
         """The agent is done: free its seat and end its cache group."""
@@ -230,21 +242,34 @@ class Residency:
             assert self.seats is not None
             self.seats.release()
 
-    def _after(
-        self, agent: int, delay_s: float, hint: Callable[[], Awaitable[None]]
-    ) -> None:
+    def _after(self, agent: int, delay_s: float, start: Callable[[], object]) -> None:
+        """Call ``start`` ``delay_s`` seconds from now unless the agent comes
+        back first."""
         if delay_s <= 0:
-            self._spawn(hint())
+            start()
             return
-        handle = asyncio.get_running_loop().call_later(
-            delay_s, lambda: self._spawn(hint())
-        )
+        handle = asyncio.get_running_loop().call_later(delay_s, start)
         self.timers.setdefault(agent, []).append(handle)
 
-    def _spawn(self, hint: Awaitable[None]) -> None:
+    def _spawn(self, hint: Awaitable[None]) -> asyncio.Task:
         task = asyncio.ensure_future(hint)
         self.tasks.add(task)
         task.add_done_callback(self._settle)
+        return task
+
+    def _start_demotion(self, agent: int, category: str) -> None:
+        self.demoting[agent] = self._spawn(self._demote(agent, category))
+
+    async def _demotion_answered(self, agent: int) -> None:
+        """Wait until the engine has answered the agent's demotion in flight
+        (see the module docstring)."""
+        task = self.demoting.pop(agent, None)
+        if task is None or task.done():
+            return
+        t0 = self.log.now()
+        await asyncio.wait({task})
+        self.log.add(agent=agent, kind="demote_order_wait", t0=t0, t1=self.log.now())
+        self._raise_failure()
 
     def _settle(self, task: asyncio.Task) -> None:
         self.tasks.discard(task)
@@ -285,6 +310,7 @@ class Residency:
         if self.seats is not None:
             await self.seats.acquire()
         try:
+            await self._demotion_answered(agent)
             t0 = self.log.now()
             await warm()
             self.log.add(agent=agent, kind="warm", t0=t0, t1=self.log.now())

@@ -34,11 +34,19 @@ contention a call takes longer instead of doing less:
   (``kernels/stream.c``), which competes with decode for memory bandwidth.
 * ``pandas-small``: one core, a join/group/sort pass over 8M rows per unit
   (``kernels/pandas_job.py``).
+
+Each tool's ``Cost`` is fitted once on the machine and saved, so repeated
+runs replay the same work units (``run_offload --tool-costs``):
+
+    python -m test.agent_offload.tools --toolbox-dir <dir> --repeats 3 \
+        --output tool_costs.json
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
 import os
 import signal
 import statistics
@@ -66,6 +74,26 @@ class Cost:
 
     def wall(self, units: int) -> float:
         return self.s0 + units * self.u
+
+
+def save_costs(costs: dict[str, Cost], path: Path) -> None:
+    path.write_text(
+        json.dumps(
+            {tool: {"s0": c.s0, "u": c.u} for tool, c in costs.items()}, indent=1
+        )
+    )
+
+
+def load_costs(path: Path) -> dict[str, Cost]:
+    """The costs ``save_costs`` wrote; every tool but ``sleep`` must be there."""
+    costs = {
+        tool: Cost(float(cost["s0"]), float(cost["u"]))
+        for tool, cost in json.loads(path.read_text()).items()
+    }
+    missing = set(TOOL_NAMES) - {"sleep"} - set(costs)
+    if missing:
+        raise ValueError(f"{path} has no cost for {sorted(missing)}")
+    return costs
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,3 +164,20 @@ class Toolbox:
             raise
         if returncode != 0:
             raise RuntimeError(f"tool {tool} exited with {returncode}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Fit and save every tool's Cost.")
+    p.add_argument("--toolbox-dir", type=Path, required=True)
+    p.add_argument("--repeats", type=int, required=True)
+    p.add_argument("--output", type=Path, required=True)
+    args = p.parse_args()
+    if args.output.exists():
+        raise FileExistsError(f"{args.output} exists; the runs share one fit")
+    toolbox = Toolbox.build(args.toolbox_dir)
+    save_costs(toolbox.calibrate(list(TOOL_NAMES), args.repeats), args.output)
+    print(args.output.read_text())
+
+
+if __name__ == "__main__":
+    main()

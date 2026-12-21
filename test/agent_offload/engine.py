@@ -41,7 +41,7 @@ import re
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from test.agent_offload.events import Generation
+from test.agent_offload.events import EngineLoad, Generation
 from test.agent_offload.metrics import parse_metrics
 
 from tokenspeed.runtime.engine import zmq_wire
@@ -115,10 +115,12 @@ class Engine:
         cls,
         server_args: list[str],
         *,
+        env: dict[str, str],
         startup_timeout_s: float,
         metrics_port: int | None,
     ) -> Engine:
-        """Start the engine with ``server_args`` (``ServerArgs``' command line).
+        """Start the engine with ``server_args`` (``ServerArgs``' command line)
+        and ``env`` over this process's environment.
 
         ``metrics_port`` is the ``--metrics-port`` in ``server_args``, whose
         ``/metrics`` the runs snapshot, or None without ``--enable-metrics``.
@@ -128,6 +130,7 @@ class Engine:
             num_engines=1,
             routing="round_robin",
             startup_timeout_s=startup_timeout_s,
+            env=env,
         )
         metrics_url = (
             None if metrics_port is None else f"http://127.0.0.1:{metrics_port}/metrics"
@@ -152,6 +155,11 @@ class Engine:
     def kv_cache_size_tokens(self) -> int:
         """The tokens the engine's Device KV cache holds."""
         return int(self.driver.engines()[0]["kv_cache_size_tokens"])
+
+    def load(self) -> EngineLoad:
+        """The engine's latest reported load."""
+        running, waiting, active_pages, total_pages = self.driver.frontend.loads()[0]
+        return EngineLoad(running, waiting, active_pages, total_pages)
 
     async def generate(
         self,
@@ -249,9 +257,8 @@ class Engine:
             changed += int(match.group(1))
         return changed
 
-    async def flush_cache(self, idle_timeout_s: float) -> None:
-        """Wait until the engine runs and queues no request, then drop every
-        cached prefix."""
+    async def wait_idle(self, idle_timeout_s: float) -> None:
+        """Wait until the engine runs and queues no request."""
         deadline = time.monotonic() + idle_timeout_s
         while any(
             running or waiting for running, waiting, *_ in self.driver.frontend.loads()
@@ -259,6 +266,10 @@ class Engine:
             if time.monotonic() > deadline:
                 raise TimeoutError("the engine did not go idle")
             await asyncio.sleep(0.5)
+
+    async def flush_cache(self, idle_timeout_s: float) -> None:
+        """Wait until the engine is idle, then drop every cached prefix."""
+        await self.wait_idle(idle_timeout_s)
         replies = await self._control(FlushCacheReqInput())
         if not all(reply.success for reply in replies):
             raise RuntimeError("the engine refused to flush its cache")

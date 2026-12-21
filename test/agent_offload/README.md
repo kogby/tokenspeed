@@ -26,7 +26,12 @@ python -m pytest test/agent_offload
 
 | File | Responsibility |
 | --- | --- |
-| `run_offload.py` | The sweep: tier layouts × residency modes × agent counts |
+| `run_offload.py` | One run: a tier layout, a residency mode and a number of agents on a fresh engine |
+| `monitor.py` | The run's memory timeline and the watchdog that ends it under a memory floor |
+| `sweep.py` | The GB10 sweep: every run in a fresh container after `reset_env.py`, resumable |
+| `reset_env.py` | Host-side reset before each run (Disk tier, page cache, TRIM, baseline) |
+| `aggregate.py` | The sweep's tables: mean ± sd per setting and number of agents |
+| `Dockerfile.gb10` | The image the GB10 runs use |
 | `kv_move.py` | Microbenchmark: rebuild vs. move out and back, and the stall it causes |
 | `engine.py` | Drives a headless engine from one asyncio loop over `WireDriver`'s frontend |
 | `residency.py` | Seats and demotion hints: the residency modes |
@@ -34,16 +39,16 @@ python -m pytest test/agent_offload
 | `tiers.py` | Engine arguments of the `none`, `host` and `disk` layouts |
 | `workload.py` | Trace requests turned into scripts, scaled down by `Shape` |
 | `tracelab.py` | The TraceLab trace as one row per model step |
-| `tools.py`, `kernels/` | The programs that stand in for tool calls |
+| `tools.py`, `kernels/` | The programs that stand in for tool calls, and their fitted costs |
 | `metrics.py` | Prometheus samples and a decoding neighbour's token gaps |
-| `configs/` | Deployment arguments, such as `gb10_qwen3_8b.json` |
+| `configs/` | Engine configs, such as `gb10_qwen38_27b.json`, and the sweep's config |
 
 ## How the study maps onto TokenSpeed
 
 | llama.cpp study | Here |
 | --- | --- |
 | One slot per agent | One cache group per agent (`cache_group_id = agent-<i>`) |
-| KV capacity of S slots | `--kv-agents K`: a Device pool of K full contexts (`--max-total-tokens`) |
+| KV capacity of S slots | `--kv-tokens`: the Device pool in tokens (`--max-total-tokens`) |
 | S slots also limit who runs | `--seats S`: at most S agents in a model step |
 | Keep-resident | `none:resident` (no eviction happens) |
 | Drop-and-recompute | `none:lru` |
@@ -85,6 +90,13 @@ than the study's Tool-aware policy, which refused to take a slot from a read,
 edit or plan agent; here such an agent is only not moved ahead in the
 eviction order.
 
+A client demotion travels apart from the agent's requests. The engine applies
+one whether or not the group runs, and only the group's next admission lifts
+it, so a demotion that arrived after the agent's next request would hold the
+agent's cache demoted while it runs. The agent's next request, and the
+oracle's warming request, therefore wait for its demotion to be answered;
+`demote_order_waits` and `demote_order_wait_s` count those waits.
+
 Demotion also moves no data, unlike the study's slot save, which wrote a
 slot to a file when the policy chose to. A demoted block stays on the Device
 until another request needs its pages; it is evicted first then, written
@@ -103,56 +115,99 @@ should stay small (`--host-l2-gb`).
 
 1. Download the trace: `gh release download v0.0.1 -R uw-syfi/TraceLab -p '*.duckdb'`.
    The first run caches its steps in a Parquet file beside it.
-2. Write the deployment's engine arguments as a JSON list, without the model,
-   the tier flags, `--max-total-tokens` or the metrics flags, which the tools
-   add. `configs/gb10_qwen3_8b.json` serves Qwen3-8B BF16 on GB10.
-   `--max-model-len` must cover `--context`.
+2. Write the deployment's engine config: `{"args": [...], "env": {...}}`, the
+   engine arguments without the model, the tier flags, `--max-total-tokens` or
+   the metrics flags, which the tools add, and the environment the engine
+   starts with, such as kernel overrides. `configs/gb10_qwen38_27b.json`
+   serves Qwen3.8-27B BF16 on GB10. `--max-model-len` must cover `--context`.
 3. For the `disk` tier, choose a directory on a local NVMe file system that
    supports O_DIRECT (ext4 or XFS), and a write budget for the drive.
+4. Fit the tools' costs once, on an otherwise idle machine; every run replays
+   the same work units from this file:
 
-`--toolbox-dir` receives the compiled stream kernel. The first step of
-`run_offload.py` times each tool program alone (`--calibration-repeats`), so
-run it on an otherwise idle machine.
+   ```bash
+   python -m test.agent_offload.tools --toolbox-dir /tmp/agent-tools \
+       --repeats 3 --output results/tool_costs.json
+   ```
 
-## Run the sweep
+`--toolbox-dir` receives the compiled stream kernel.
 
-The study's main setting is 32K contexts, two requests per agent, tool calls
-and waits capped at 120 s, and a Device pool and seats for two agents:
+## Run one run
+
+A run is one `TIER:MODE` with one number of agents, on a freshly started
+engine. The requests of `--sampled-agents` agents are drawn and the run
+replays the first `--agents`, so runs with different numbers of agents share
+their agents:
 
 ```bash
-python -m test.agent_offload.run_offload --model Qwen/Qwen3-8B \
-    --engine-args test/agent_offload/configs/gb10_qwen3_8b.json \
+python -m test.agent_offload.run_offload --model Qwen/Qwen3.8-27B \
+    --engine-config test/agent_offload/configs/gb10_qwen38_27b.json \
     --trace-db data/syfi_coding_trace.duckdb --toolbox-dir /tmp/agent-tools \
-    --output-dir results/offload-e3 \
-    --runs none:resident none:lru host:tool disk:lru disk:tool disk:engine-tool \
-    disk:oracle \
-    --agents 4 6 --seats 2 --kv-agents 2 --metrics-port 18090 \
-    --host-l2-gb 8 --disk-dir /nvme/ts-disk --disk-gb 64 --disk-io io_uring \
+    --tool-costs results/tool_costs.json --output-dir results/disk-tool-n16 \
+    --run disk:tool --agents 16 --sampled-agents 16 --seats 4 \
+    --kv-tokens 580000 --initial-context 98304 --context 131072 \
+    --max-out 256 --requests-per-agent 1 --metrics-port 18090 \
+    --host-l2-gb 12 --disk-dir /nvme/ts-disk --disk-gb 256 --disk-io io_uring \
     --disk-write-mbps 2000
 ```
 
-The engine starts once per tier, and the cache is flushed before every run.
-`summary.csv` has one row per run:
+`--kv-tokens` must hold `--seats` full contexts: the retraction snapshot pool
+is off, so a seated request that found no Device room would abort. While the
+agents run, `memory.csv` records `MemAvailable`, the engine's load, the
+resident share of its Device KV pages and the Disk bytes every second, and a
+`MemAvailable` under `--mem-floor-gb` ends the run as failed.
 
-- `throughput_rpm`, and `request_p50_s` / `request_p95_s`: request time
-  including tools, waits and queueing.
+`status.json` says `ok` or `failed` with the reason. A finished run's
+`summary.csv` has one row:
+
+- `throughput_tok_s`, `throughput_rpm`, and `request_p50_s` /
+  `request_p95_s`: request time including tools, waits and queueing.
 - `decode_tok_s`: the decode rate one agent sees.
 - `ttft_p50_s` / `ttft_p95_s`.
 - `prefill_tokens`: prompt tokens the cache did not serve.
-- `seat_wait_s`.
-- `demotes`, `demoted_blocks` and `warms`.
+- `prefix_unresumable_kv_tokens`: matched KV tokens past the last State
+  checkpoint, which a hybrid model cannot resume from.
+- `prefix_host_hit_tokens`, `disk_write_bytes`, `disk_read_bytes` (empty
+  without a Disk tier).
+- `seat_wait_s`, `demotes`, `demoted_blocks`, `warms`, `demote_order_waits`
+  and `demote_order_wait_s`.
+- `min_mem_available_gb` and `peak_kv_resident_usage` from the timeline.
 - `kv_cache_tokens`: the Device pool the engine reports.
-- `disk_io_bytes_total.*`.
 
 `all_tokens_decoded` checks that every step decoded its requested tokens.
-`log_<run>.csv` has every event, and `metrics_<run>.json` the growth of every
+`log.csv` has every event, and `metrics.json` the growth of every
 `tokenspeed:` sample.
+
+## Run the GB10 sweep
+
+`GB10_TEST_PLAN.md` describes the experiments. Build the image on the GB10
+(`docker build -f test/agent_offload/Dockerfile.gb10 -t agent-offload:gb10 .`),
+then once:
+
+1. Record the idle machine, with the resident service stopped:
+   `sudo python3 -m test.agent_offload.reset_env baseline --output results/baseline.json`.
+2. Mark the Disk tier's root, which the reset empties as root:
+   `touch <nvme>/agent-offload/.agent-offload-disk-root`.
+3. Copy `configs/sweep_gb10_qwen38_27b.json` and fill in its null values: the
+   host paths, and `kv-tokens` and `disk-write-mbps` from E0 and E1.
+
+Then, from the repository root:
+
+```bash
+sudo python3 -m test.agent_offload.sweep --config <sweep config> \
+    --results /work/results
+python -m test.agent_offload.aggregate --runs-dir /work/results/runs \
+    --output-dir /work/results/tables
+```
+
+Each run resets the machine and starts a fresh container; the same command
+resumes a stopped sweep. `aggregate.py` writes `table.csv` and `tables.md`.
 
 ## Measure moving vs. recomputing
 
 ```bash
 python -m test.agent_offload.kv_move --model Qwen/Qwen3-8B \
-    --engine-args test/agent_offload/configs/gb10_qwen3_8b.json \
+    --engine-config test/agent_offload/configs/gb10_qwen3_8b.json \
     --tier disk --host-l2-gb 8 --disk-dir /nvme/ts-disk --disk-gb 64 \
     --disk-io io_uring --disk-write-mbps 2000 --metrics-port 18090 \
     --kv-tokens 40960 --host-filler-tokens 60000 \
@@ -175,7 +230,7 @@ Some behavior can be confirmed only on a GPU:
   `restore_disk_read_bytes` near its KV size confirm that the restore came
   from the Disk tier. If demoted blocks are dropped before cleaning writes
   them, `disk:tool` shows more `prefill_tokens` than `disk:lru`.
-- `kv_cache_tokens` should match `--kv-agents` × `--context`.
+- `kv_cache_tokens` should match `--kv-tokens`.
 - `engine-tool` demotes inside the engine. Run it with
   `TS_HOST_LOG=info,ts_control=debug` to log a `deferred cache demotion` line
   for each, with the number of blocks it demoted.

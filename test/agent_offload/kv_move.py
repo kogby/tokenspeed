@@ -24,7 +24,7 @@
 again, and how much either stalls another agent's decode.
 
     python -m test.agent_offload.kv_move --model <model> \
-        --engine-args test/agent_offload/configs/gb10_qwen3_8b.json \
+        --engine-config test/agent_offload/configs/gb10_qwen3_8b.json \
         --tier disk --host-l2-gb 8 --disk-dir <nvme dir> --disk-gb 64 \
         --disk-io io_uring --disk-write-mbps 2000 --metrics-port 18090 \
         --kv-tokens 40960 --host-filler-tokens 60000 \
@@ -58,8 +58,13 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from test.agent_offload.engine import Engine
 from test.agent_offload.events import Generation
-from test.agent_offload.metrics import disk_bytes, metric_deltas, stall_ms
-from test.agent_offload.tiers import TIERS, TierSizes, engine_args
+from test.agent_offload.metrics import (
+    DISK_IO_BYTES,
+    metric_deltas,
+    metric_total,
+    stall_ms,
+)
+from test.agent_offload.tiers import TIERS, TierSizes, engine_args, load_engine_config
 
 import pandas as pd
 
@@ -71,7 +76,7 @@ _NEIGHBOUR_CONTEXT = 512
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--model", required=True)
-    p.add_argument("--engine-args", type=Path, required=True)
+    p.add_argument("--engine-config", type=Path, required=True)
     p.add_argument("--tier", choices=TIERS, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--metrics-port", type=int, required=True)
@@ -198,10 +203,14 @@ class Bench:
             "cold_ttft_s": ttft(cold),
             "cold_cached_tokens": cold.cached_tokens,
             "push_s": push_s,
-            "push_disk_write_bytes": pushed.get(disk_bytes("write")),
+            "push_disk_write_bytes": metric_total(
+                pushed, DISK_IO_BYTES, direction="write"
+            ),
             "restore_ttft_s": ttft(restore),
             "restore_cached_tokens": restore.cached_tokens,
-            "restore_disk_read_bytes": restored.get(disk_bytes("read")),
+            "restore_disk_read_bytes": metric_total(
+                restored, DISK_IO_BYTES, direction="read"
+            ),
             "hot_ttft_s": ttft(hot),
             "hot_cached_tokens": hot.cached_tokens,
             "neighbour_base_gap_ms": cold_stall["base_gap_ms"],
@@ -243,10 +252,11 @@ def main() -> None:
         > args.kv_tokens
     ):
         raise ValueError("--kv-tokens must hold the longest context and the neighbour")
+    config = load_engine_config(args.engine_config)
     args.output_dir.mkdir(parents=True, exist_ok=False)
     server_args = engine_args(
         model=args.model,
-        base_args=json.loads(args.engine_args.read_text()),
+        base_args=config.args,
         tier=args.tier,
         sizes=sizes,
         kv_tokens=args.kv_tokens,
@@ -257,12 +267,14 @@ def main() -> None:
             {
                 "args": {key: str(value) for key, value in vars(args).items()},
                 "engine_args": server_args,
+                "engine_env": config.env,
             },
             indent=1,
         )
     )
     engine = Engine.start(
         server_args,
+        env=config.env,
         startup_timeout_s=args.startup_timeout_s,
         metrics_port=args.metrics_port,
     )

@@ -1,0 +1,327 @@
+# GB10 測試計畫：Qwen3.8-27B 把記憶體真的用滿，逼 cache offload 到 SSD
+
+分支：`kogby/tokenspeed` 的 `agent-offload`。所有實驗都在 GB10 上跑。
+
+## 1. 目標
+
+在 GB10 上用 Qwen3.8-27B 建立一個 workload，讓多個長 context 的 coding agent 的 cache 總量**超過整台機器 128 GB 的實體記憶體**。不加任何人為的容量上限，記憶體是真的不夠，只能寫進 SSD 或丟掉重算。要回答四個問題：
+
+| # | 問題 |
+| --- | --- |
+| Q1 | demote 有沒有作用？client 端（`tool`）和引擎端（`engine-tool`）都要看 |
+| Q2 | 在真實大小（96K–128K context）下，從 SSD 讀回比重算快多少？ |
+| Q3 | 記憶體不夠時，有 SSD 和沒有 SSD（丟掉重算）、各種 demote 策略、不搬（排隊等位置）比起來，throughput 和 latency 差多少？ |
+| Q4 | 要不要做主動 offload？（第 9 節決策表） |
+
+## 2. 模型：Qwen3.8-27B
+
+| 項目 | 值 | 對實驗的影響 |
+| --- | --- | --- |
+| 架構 | 64 層：48 層 linear attention（Gated DeltaNet）+ 16 層 full attention。類別是 `Qwen3_5ForConditionalGeneration`，TokenSpeed 的 `qwen3_5.py` 直接支援 | 每個 request 的 cache 有兩種：KV 和 State |
+| 權重 | BF16 約 54 GB（`--language-model-only` 不載 vision encoder，MTP 預設不載） | 吃掉四成記憶體，剩給 cache 的不多 |
+| KV | 每個 token 65,536 B（16 層 × 4 KV heads × 256 × K、V 兩份 × 2 B）。128K context ≈ 8.6 GB | 只有 Qwen3-8B 的 45% |
+| State | 每個 checkpoint 約 154 MB（48 層的 float32 狀態） | 大小固定，跟 context 長度無關 |
+| context | 原生 262K | 不用 YaRN |
+
+**接回 prefix 的規則**（`docs/design/scheduler.md` 1.2 節）：
+
+- 要從位置 T 接著算，需要 [0, T) 的 KV，加上**剛好在 T** 的 State checkpoint。State 不見的話，從更早的 checkpoint 開始重算；一個都沒有就從頭算。
+- scheduler 預設在 prompt 結尾和每個 request 結束時存 checkpoint。harness 的下一步是把上一步的 prompt 和回覆原封不動接上新 token，所以會從上一步結束的位置接回。
+- **不要開 `--enable-state-checkpoint-in-forward`**。開了之後 request 結束時不存 State，每一步都要重算上一步的回覆。
+- KV 和 State 一起搬。底下沒有任何 checkpoint 的 KV 接不回去，淘汰時不寫回（`cache_evictor.cpp:236-242`）。Disk 也存 State，讀回時一起讀（Disk → Host → Device）。
+
+## 3. 先修引擎：demote 從丟棄改成 lazy offload
+
+查 code 發現，upstream 的 session / cache group demote 把資料當成可以丟的，`ended=false` 也一樣：
+
+1. demote 把 block 的 epoch 設成 0，跟「已經被取代的輸入」同一個值。新 request 進場、把這些 block 擠出 Device 時，**不寫回 Host**，直接丟掉（`cache_evictor.cpp:214-228`）。`test_checkpoint_demotion.cpp:641` 的測試就是斷言這件事。
+2. Host 往 Disk 的 cleaner **跳過**被 demote 的 session 的資料（`disk_manager.cpp:70-72`）。
+
+結果是 `disk:tool` 和 `disk:engine-tool` 會把閒置 agent 的 cache 丟掉、之後重算，跟「先把閒置 agent 送進 SSD」相反。這跟模型無關，Qwen3-8B 也一樣。`cache-concepts.md` 裡我之前寫的「demote 之後照常 write-back」是錯的。
+
+**修法（C++ scheduler，在 fork 內）**：把 demote 分成兩種意思。
+
+| | `ended=false`（閒置，之後會回來） | `ended=true`（結束，不會回來） |
+| --- | --- | --- |
+| 現在 | 丟棄 | 丟棄 |
+| 修正後 | **優先下放**：最先被擠出 Device，但照常寫回 Host；Host 的 cleaner 照常寫進 Disk，而且因為排在最前面，最先寫 | 維持丟棄 |
+
+改了什麼：
+
+- 每個 cache entry 多一個標記 `session_demoted`。因為 owner 被 demote 而停在 epoch 0 的 entry 會帶這個標記；owner 回來以後再被用到就清掉。「閒置 session 的 block」和「已經被取代的輸入」的 epoch 都是 0，要靠這個標記分開，後者照舊丟掉。
+- `CacheStore::IsSupersededEntry`：epoch 0、而且不是閒置 session 的 entry，才算可以丟的。
+- `cache_evictor.cpp`：閒置 session 的 block 被擠出 Device 時，照常寫回 Host。
+- `disk_manager.cpp`：`MetadataIsCleanable` 只排除已結束的 session；5 處排除 epoch 0 State 的判斷改用 `IsSupersededEntry`，閒置 session 的 State 也會被寫進 Disk。
+- `SessionRegistry` 不用改：tag 本來就記著 `ended`。
+- 測試：改寫 `test_checkpoint_demotion.cpp` 原本斷言「丟棄」的那個測試（閒置寫回、結束丟棄）；新增閒置 session 的 superseded 輸入仍然丟棄（`test_cache_coordinator.cpp`）、閒置 session 的 checkpoint 會被 clean 進 Disk 而結束的不會（`test_disk_tier.cpp`）。
+- 文件：`cache-concepts.md`（改掉寫錯的那句）、harness 的 `README.md`。
+- 範圍：只改 LRU。`--prefix-cache-evict-policy gds` 有自己的規則，仍然丟棄，所以實驗一律用預設的 `lru`。
+- Rust engine 透過 symlink 編的是 repo 裡的 scheduler，所以從這個 branch build engine 就會帶到修正，不需要另外裝 scheduler wheel。
+- 驗證：fork 的 `scheduler-cpp-test.yml`（gcc、ASan/UBSan、TSan）。
+
+這仍然是被動下放：資料要等記憶體不夠時才搬。主動 offload（閒置時就先寫進 SSD）照原定計畫，GB10 量完再決定（第 9 節）。
+
+## 4. 記憶體預算
+
+| 項目 | 估計 | 說明 |
+| --- | ---: | --- |
+| OS、docker、k0s、cloudflared | 8 GB | E0 實測 |
+| Qwen3.8-27B BF16 weights | 約 54 GB | 不含 vision、MTP |
+| activations、CUDA graphs、workspace | 6 GB | E0 實測 |
+| Host L2（從 Disk 讀回時的暫存區） | 12 GB | 要放得下一個讀回中的 context（128K ≈ 8.6 GB 加上 State），E3 驗證 |
+| 安全餘量（watchdog 的下限） | 8 GB | unified memory 用光整台機器會卡死 |
+| **Device arena（KV 和 State 共用）** | **約 40 GB ≈ 580K tokens** | E0 校準後固定成 `--kv-tokens` |
+
+Device 上沒有分開的 State pool，KV 和 State 共用同一塊空間。每個正在跑的 request 在每個 State group（共 2 個）各佔幾個 State block，4 個 seat 合計約 1–2 GB。
+
+## 5. Workload：cache 總量超過整台機器
+
+- **引擎參數**：`--language-model-only --attention-backend triton --max-model-len 131072 --max-num-seqs <seats>`，KV 用 BF16，不開 speculative decoding，加上 E0 決定的 kernel override。
+- **每個 agent 的起點**：先帶 96K tokens 的初始 context，模擬已經讀進大量程式碼的 coding agent。之後照 TraceLab 的步驟累加：每步新 input 最多 2048、output 最多 256，tool 和等人上限都是 120 s。context 上限 128K，超過就 compaction。
+- **agent 數 N = 2、4、8、12、16**，**seats = min(4, N)**：同時最多 4 個 agent 在做 model step。4 × 128K = 524K tokens，Device arena 放得下，正在跑的 request 不會被 abort。
+
+我在 Mac 上用 harness 的 request builder 算出各 agent 的 KV 峰值總和（seed 0，每個 agent 1 個 request）。State 另外每個 agent 約 0.15–0.3 GB。
+
+| agents | KV 峰值總和 | 相對 Device + Host（≈ 52 GB） | 加上權重，相對實體記憶體 128 GB |
+| ---: | ---: | ---: | --- |
+| 2 | 13.9 GB | 0.27 倍 | 放得下：基準點 |
+| 4 | 28.0 GB | 0.54 倍 | 放得下：對照組，offload 不應該有影響 |
+| 8 | 54.4 GB | 1.05 倍 | 剛好開始溢出到 SSD |
+| 12 | 82.2 GB | 1.6 倍 | 加上權重 136 GB，超過實體記憶體 |
+| 16 | 110.6 GB | 2.1 倍 | 加上權重 165 GB，必須靠 SSD |
+
+峰值總和是上限，因為各 agent 的 context 不會同時到頂。實際有沒有溢出到 SSD，以實驗中的 Disk 寫入量為準。
+
+**Q2 的預期**：27B 重算很貴、KV 又小，所以 SSD 讀回的優勢比 Qwen3-8B 大很多。128K context 從 SSD 讀回是 8.6 GB，約幾秒；重算 128K tokens 估計要 1–2 分鐘，E0 實測。
+
+## 6. 實驗前要先改的 harness
+
+這些是程式碼，在 Mac 上寫，用 fork 的 Linux CI 驗證：
+
+1. `run_offload` 改用 `--kv-tokens`（`kv_move` 本來就是）：pool 大小直接給 E0 校準出來的值，取代原本的 `--kv-agents` × context。另外檢查 seats × context 是否放得進 pool。
+2. `--initial-context`：每個 agent 的初始 context 長度。
+3. 新增 `configs/gb10_qwen38_27b.json`：第 5 節的引擎參數，加上 E0 決定的 kernel override。
+4. 記憶體時間線（`monitor.py`）：每秒記錄 `MemAvailable`、引擎的 load、Device KV 頁的占用比例（含可回收的 prefix）、Disk 讀寫量，寫到每個 run 目錄的 `memory.csv`。這份資料用來證明「記憶體真的滿了」。
+5. watchdog：`MemAvailable` 低於 8 GB 就停掉該次 run，標記為失敗。
+6. GB10 用的 build 檔 `test/agent_offload/Dockerfile.gb10`：照先前在 GB10 上建 image 時找出的需求（sm_121a、`TRITON_PTXAS_PATH`、和 flashinfer 版本對上的 runner image），加上用 `test/ci_system/install_tokenspeed_engine.sh` 編 Rust engine 的步驟，以及 harness 自己要的套件。
+7. 一個 run 一個 process：`run_offload` 目前每個 tier 只起一次引擎，run 之間只 flush cache。改成 `run_offload` 一次只跑一個設定、一個 N，由 sweep driver 為每個 run 開一個新的 container。
+8. `--tool-costs <json>`：讀入事先量好的 tool 成本。現在每次啟動都會重量一次，每次量到的值不同，tool 的工作量就跟著變，3 次重複就不是同一個 workload。
+9. `reset_env.py`：E4 每個 run 之前的環境重置和基準檢查（第 7 節 E4）。清 page cache 和 TRIM 要 root；sweep 要無人值守跑好幾天，不能中途等 sudo 密碼，所以整個 sweep 用 sudo 跑，直接呼叫重置。
+10. `sweep.py`：產生 90 個 run 的清單，每輪打亂順序，每個 run 前重置環境並開一個新的 container，跳過已經有結果的 run（中斷後可以接著跑），每輪最後把失敗的 run 重跑一次。JIT 編譯快取掛在 host 的目錄上，跨 run 保留。
+11. `aggregate.py`：把所有 run 的 `summary.csv` 整理成第 7 節 E4 的表。
+12. summary 加上 `prefix_unresumable_kv_tokens`：KV 還在、但沒有 State 所以接不回去的 token 數。重算量變大時，用它分辨是不是 State 掉了。
+13. 擠出時的寫回等待 `evict_writeback_wait_s`：lazy offload 的搬運發生在別的 request 進場、需要空間的那一步。被擠出的 block 要先複製到 Host，而這些頁已經分給新 request，所以那一步的 forward 要排在複製後面（`python/tokenspeed/runtime/cache/l2/executor.py` 的 `submit_write_backs`）。在這段複製前後放 CUDA event，事後再讀時間，不在 forward 路徑上同步；同時記下每一步寫回的頁數和 bytes。輸出每個 run 的總等待秒數和每一步的明細。第 9 節決定要不要做 eager offload 時看這個數字。這項會動到引擎：用一個預設關閉的參數開啟，並補測試。
+14. client 送出的 demote 和下一個 request 的順序（`tool`、`oracle` 模式）：`residency.acquire` 送出 agent 的下一個 request 之前，先等這個 agent 已送出、還沒回覆的 demote 完成。原因：demote 是獨立的控制訊息，tool 很快結束時，它可能比下一個 request 晚被引擎處理。C++ 收到 demote 時，不管 agent 有沒有 request 在跑都會設上標記（`session_registry.cpp` 的 `SessionRegistry::demote`），要到再下一個 request 排進來才清掉；這段期間 agent 剛跑完的 context 會被當成閒置。收到回覆代表引擎已經套用 demote，之後的 request 一定會清掉標記。記錄因此等待的次數和秒數（`demote_order_wait_s`），看這個 race 在 GB10 上多常發生。只改 harness，並在 `test_agent_offload.py` 用回覆較慢的假引擎補測試。`engine-tool` 不受影響：計時和新 request 都在引擎同一個 event loop 裡處理。
+
+## 7. 實驗（全部在 GB10）
+
+### E1：SSD 基準（服務照跑也可以做）
+
+```bash
+df -hT; lsblk -o NAME,SIZE,MODEL,MOUNTPOINT      # NVMe 上的 ext4/XFS 目錄，空間 > 300 GB
+dd if=/dev/zero of=<NVME>/ts-disk/w bs=16M count=1024 oflag=direct    # 16 GB 循序寫入
+cargo run --release -p tokenspeed-disk --example disk_bench -- <NVME>/ts-disk/b 32 1024 32 uring 30   # O_DIRECT 隨機讀
+```
+
+產出：寫入和讀取的 GB/s。用這個數字估「128K context（8.6 GB）從 SSD 讀回要幾秒」，再和 E3 實測比對。
+
+### E0：建置、kernel 檢查與記憶體校準（停服務後的第一步）
+
+1. 你停掉機器上常駐的推論服務（`docker stop <容器>`）。確認沒有其他 GPU 工作在跑，`free -g` 有 115 GB 以上可用。
+2. 在 GB10 上 build image（約 1 小時），下載 `Qwen/Qwen3.8-27B`（56 GB）。
+3. **kernel 檢查**。sm_121 上目前只確認 Triton attention 能跑，有幾個 kernel 預設會選沒在 sm_121 驗證過的實作：
+
+   | kernel | 預設 | 失敗時的備案 |
+   | --- | --- | --- |
+   | full attention（head_dim 256） | `--attention-backend triton` | 沒有備案，跑不動就要先修 kernel。head_dim 256 的 tile 可能超過每個 block 的 shared memory（推測，未驗證） |
+   | GDN decode | FlashInfer（float32 State） | `TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_GDN_DECODE_STEP=triton` |
+   | causal conv1d prefill | CuTe DSL | `TOKENSPEED_KERNEL_OVERRIDE_CONV_CAUSAL_CONV1D_PREFILL=triton`、`TOKENSPEED_KERNEL_OVERRIDE_CONV_CAUSAL_CONV1D_PREFILL_QKV=triton` |
+   | GDN prefill、gated RMSNorm、mRoPE | Triton | 不用改 |
+
+   用 `TOKENSPEED_KERNEL_VERBOSE=1` 起引擎，跑一個短 request，從 log 確認每個 kernel 選到哪個實作。哪個失敗就改用備案。最後選定的寫進 config，之後所有實驗都固定不變。
+4. 用長 context 設定起引擎，先不給 `--max-total-tokens`，讓引擎自己依記憶體算 pool。記錄 `kv_cache_size_tokens`、起機後的 `MemAvailable`、Host L2 實際占用。
+5. 送一個 128K tokens 的 request，做完 prefill 再 decode 16 個 token。量 prefill 時間（也就是一次重算的代價）和 prefill 速度（tok/s），用來更新 E4 的時間估計。
+6. 依第 4 節的預算定出 `--kv-tokens`，之後所有實驗都固定用這個值。
+7. 記錄 E4 重置要用的基準：vLLM 停掉、什麼都沒跑時的 `MemAvailable` 和 GPU 閒置溫度（`sudo python3 -m test.agent_offload.reset_env baseline --output /work/results/baseline.json`）。同時在 NVMe 上建好 disk root，放一個標記檔 `.agent-offload-disk-root`，重置只會清這個目錄底下的 `ts-disk`。
+8. 量一次 tool 成本，存成 `/work/results/tool_costs.json`（`python -m test.agent_offload.tools --toolbox-dir /tmp/agent-tools --repeats 3 --output /work/results/tool_costs.json`）。E4 的 90 個 run 都用這一份。
+
+**Gate G0：** 128K 的 request 跑得完，而且 `MemAvailable` 還在 8 GB 以上。失敗的話，退到初始 64K、上限 96K。這樣壓力會變小：N=12 只超出 1.1 倍，N=16 超出 1.5 倍。
+
+### E2：正確性 gates（引擎修正之後）
+
+1. client 端 `demote` 一個閒置的 group，回傳 > 0。
+2. 用 `TS_HOST_LOG=info,ts_control=debug` 起引擎，送一個 `cache_demote_after_s=0` 的 request。log 要出現 `deferred cache demotion`，而且 `demoted > 0`。再送一個 `cache_demote_after_s=5` 的 request，3 秒內送同 group 的下一個 request，這次不應該 demote。
+3. **demote 之後資料要下放，不能丟**：agent A 跑一步之後 demote（`ended=false`），用 filler 把 Device 和 Host 擠滿，再讓 A 送下一步。A 的 cached tokens 要約等於上一步的 context，而且 Disk 讀取 > 0。同樣的流程改用 `ended=true`，cached tokens 應該接近 0。
+4. **hybrid 的接回點**：同一個 agent 連續兩步，第二步的 cached tokens 要等於第一步的 prompt 加上回覆，代表 State checkpoint 存在 request 結束的位置。
+5. τ=0 時如果 demoted 是 0，代表 request 結束後 scheduler 還沒放掉 block，demote 就先到了。修正後這些 block 不會丟（保留原本的 epoch，照常寫回），但也不會被優先擠出，`tool` 和 `lru` 的差別會消失。要先查清楚再往下做。
+
+### E3：真實大小的搬移 vs 重算（`kv_move`）
+
+```bash
+python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
+  --engine-config test/agent_offload/configs/gb10_qwen38_27b.json \
+  --tier disk --host-l2-gb 12 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
+  --disk-write-mbps <E1> --metrics-port 18090 --kv-tokens <E0> \
+  --host-filler-tokens <E0：Device arena 加 Host L2 換算的 token 數> \
+  --contexts 32768 98304 131072 --repeats 2 \
+  --output-dir /work/results/kv-move
+```
+
+每次 repeat 都要把整個 Device arena 和 Host L2 塞滿，讓這個 context 真的被擠到 SSD，然後量三件事：
+
+- cold：重算的 TTFT
+- restore：從 SSD 讀回的 TTFT，以及 Disk 讀取量
+- hot：還在 Device 上時的 TTFT
+
+再用 `--host-l2-gb 4` 跑一次 131,072 的 context。4 GB 比一個 128K context（8.6 GB）小，用來看 Host L2 放不下整個 context 時，讀回會不會不完整。
+
+**Gate G2：** `restore_cached_tokens` ≈ context，`restore_disk_read_bytes` ≈ context × 65,536 B 再加上約 154 MB 的 State。iostat 看到的裝置讀取量要和 metrics 一致，證明讀的是 SSD，不是 page cache。
+
+### E4：主實驗（多 agent，記憶體真的不夠）
+
+共同參數：`--initial-context 98304 --context 131072 --max-out 256 --kv-tokens <E0> --host-l2-gb 12 --disk-gb 256 --requests-per-agent 1 --seed 0 --tool-costs /work/results/tool_costs.json`，seats = min(4, N)。
+
+**矩陣：6 種設定 × 5 種 N × 3 次 = 90 個 run。**
+
+| 組別 | 設定 | N | 要看什麼 |
+| --- | --- | --- | --- |
+| A：擴展曲線 | `none:lru`、`disk:lru`、`none:resident` | 2、4、8、12、16 | 記憶體不夠之後，有 SSD、沒 SSD、不搬三條線怎麼分開 |
+| B：策略比較 | `disk:tool`、`disk:engine-tool` | 2、4、8、12、16 | demote 有沒有幫助；計時放引擎或 client 有沒有差別。N=2、4 是對照，應該和 `disk:lru` 一樣 |
+| C：上限參考 | `disk:oracle` | 2、4、8、12、16 | 預先知道等待時間時，最多能好到哪裡 |
+
+預期：N=2、4 時六條線重疊；N=8 開始分開；N=12、16 時 `none:lru` 大量重算，`none:resident` 大量排隊。
+
+**3 次重複**
+
+- 3 次都用 seed 0、同一組 request、同一份 `tool_costs.json`。3 次之間的差異只來自系統本身的雜訊。
+- 一輪是把 30 個設定各跑一次，共跑 3 輪。每輪內的順序用輪次編號當種子打亂，存在 `order_round<k>.json`。溫度、SSD 越用越慢這類隨時間的漂移，就不會固定偏向某個設定。
+- 每跑完一輪就有一張完整的表（n=1）。機器中途要還回去的話，已經跑完的輪也能用。
+
+**每個 run 之前的環境重置**（`reset_env.py`，sweep 在 host 上用 sudo 跑）
+
+| 步驟 | 做法 | 為什麼 |
+| --- | --- | --- |
+| 1. 新的 process | 每個 run 開一個新的 container（`docker run --rm`），只跑這一個設定，跑完 container 就結束 | Device arena、Host L2、scheduler 都從零開始，上一個 run 的 cache 不會留下 |
+| 2. 沒有殘留 | `pgrep` 找不到 tokenspeed 和 tool 程式；`nvidia-smi --query-compute-apps` 是空的 | 殘留的 process 會占記憶體和頻寬 |
+| 3. 清 Disk tier | 刪掉重建 `<disk root>/ts-disk`（disk root 要有標記檔） | 上一個 run 寫進 SSD 的 cache 不能被讀到 |
+| 4. 清 OS page cache | `sync; echo 3 > /proc/sys/vm/drop_caches` | 每個 run 讀檔都從 SSD 開始，起點相同 |
+| 5. TRIM SSD | `fstrim -v <NVME 的 mount point>` | 告訴 SSD 哪些區塊已經不用了。SSD 堆滿舊資料後寫入會變慢，不 TRIM 的話後面的 run 會比前面慢 |
+| 6. 回到基準 | `MemAvailable` 回到 E0 基準的 2 GiB 以內；GPU 溫度回到 E0 閒置溫度 +5°C 以內 | 確認記憶體沒有漏，機器也沒有還在發熱 |
+| 7. 記錄環境 | 寫進 run 目錄的 `env.json`：起始的 `MemAvailable`、GPU 溫度和時脈、SSD 剩餘空間和溫度；git commit 和 image id 記在 `sweeps.jsonl` | 結果異常時可以回頭查 |
+
+第 6 步：記憶體 5 分鐘內回不到基準，就停掉整個 sweep。這代表有東西漏了，後面的 run 都不可信。溫度 15 分鐘內回不到基準就照跑，但在 summary 裡標記 `env_warm`。
+
+刻意保留、不重置的東西：模型權重檔、Triton 編譯快取（pilot 時暖好）、`tool_costs.json`、request 組合。清掉 Triton 快取的話，每個 run 都要花幾分鐘重新編譯，編譯時間也會混進量測。
+
+**失敗處理**：watchdog 觸發、有 request 被 abort 或 process 崩潰，都記成失敗，接著跑下一個 run。每輪最後把失敗的 run 重跑一次，同樣先重置。表上每格會標出 n。
+
+**產出：完整的表**
+
+`aggregate.py` 讀所有 run 的 `summary.csv`，每個指標產生一張表。列是 6 種設定，欄是 5 種 N，每格是 3 次的「平均 ± 標準差」。
+
+| 設定 | N=2 | N=4 | N=8 | N=12 | N=16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `none:resident` | | | | | |
+| `none:lru` | | | | | |
+| `disk:lru` | | | | | |
+| `disk:tool` | | | | | |
+| `disk:engine-tool` | | | | | |
+| `disk:oracle` | | | | | |
+
+指標：throughput（tok/s）、request p50、request p95、TTFT p95、`prefill_tokens`（重算量）、`prefix_unresumable_kv_tokens`、`seat_wait_s`、`evict_writeback_wait_s`、Disk 寫入 GB、Disk 讀取 GB、Device arena 峰值占用。另外輸出 `table.csv`，每個「設定 × N × 指標」一列，欄位有 mean、sd、min、max、n，畫圖用。
+
+**先做 pilot**：`disk:lru` 在 N=16 跑一次，前面一樣先重置。確認：
+
+- 記憶體時間線上 Device arena 滿了；
+- Disk 寫入和讀取都 > 0；
+- 沒有 abort，watchdog 沒有觸發；
+- 重置加起機花多久、N=16 實際跑多久。用這兩個數字更新下面的時間估計。
+
+**時間估計**：27B 每個 token 的 prefill 計算量約是 Qwen3-8B 的 3 倍，每個 agent 又要先 prefill 96K。每個 run 預估 N=2 約 25 分鐘、4 約 40、8 約 70、12 約 95、16 約 120 分鐘。每個 run 再加約 8 分鐘的重置和起機（54 GB 權重要從 SSD 讀進來）。
+
+- 一輪：6 × 350 分鐘 + 30 × 8 分鐘 ≈ 39 小時
+- 3 輪：約 117 小時，大約 5 天
+
+這些是推估。E0 量到 prefill 速度、pilot 量到實際時間後再更新。
+
+## 8. 時程
+
+| 時段 | 內容 | 時間 |
+| --- | --- | --- |
+| 在 Mac 上 + fork CI | 引擎修正（第 3 節）、harness（第 6 節） | 機器不用停 |
+| 任何時候（服務照跑） | E1 | 1 小時 |
+| Window A（要有人在旁邊） | E0（含 kernel 檢查、量 tool 成本）→ E2 → E3 → pilot | 6–8 小時 |
+| Window B1 | E4 第 1 輪 | 約 39 小時 |
+| Window B2 | E4 第 2 輪 | 約 39 小時 |
+| Window B3 | E4 第 3 輪 | 約 39 小時 |
+
+三輪可以連著跑（約 5 天），也可以分三次借機器。`sweep.py` 會跳過已經有結果的 run，中斷後重下同一個指令就從斷點接著跑。
+
+每個 window 結束時：停掉 container、刪掉 `<NVME>/ts-disk`、由你重新啟動常駐服務（`docker start <容器>`），然後把 `/work/results`、`/work/logs` rsync 回來。
+
+## 9. 判讀與主動 offload（eager offload）的決策表
+
+每個 run 看這些數字：throughput、request p50/p95、TTFT p95、`prefill_tokens`（重算量）、`prefix_unresumable_kv_tokens`、`seat_wait_s`、`evict_writeback_wait_s`、Disk 讀寫量、記憶體時間線。兩個設定在同一個 N 的平均差距，小於兩者標準差相加時，當作沒有差別。
+
+| 觀察（agents 12、16） | 解讀 | 決定 |
+| --- | --- | --- |
+| `disk:*` 的 `prefill_tokens` 遠少於 `none:lru`，throughput 較高 | SSD 讀回取代了重算，被動版有效 | 先不做主動 offload，結果可以直接寫報告 |
+| `disk:*` 有寫入 SSD，但 `prefill_tokens` 接近 `none:lru` | cleaning 跟不上，資料還沒寫進 SSD 就被丟掉 | 做主動 offload：在工具等待期間就清到 Disk |
+| `disk:*` 有 Disk 讀取，但 `prefix_unresumable_kv_tokens` 很高 | KV 讀回來了，State 沒跟上，接不回去 | 先查 State 的寫回和 clean 順序，修好再判斷 |
+| `disk:*` 的 TTFT p95 或 `seat_wait_s` 明顯變差，且 `evict_writeback_wait_s` 佔得多 | 搬移卡在別人進場的關鍵路徑上 | 做主動 offload：把 I/O 提前到等待期間 |
+| E3 中 restore 不比 cold 快 | 這顆 SSD 讀回不比重算快 | 不做，結論是重算比較划算 |
+| `disk:tool` ≈ `disk:lru` | demote 的順序在這個壓力下影響不大 | 看上面幾列決定，和 demote 無關 |
+| `disk:engine-tool` ≈ `disk:tool` | 計時放哪裡沒差 | 保留引擎端，client 不必自己計時 |
+
+要做主動 offload 的話，照第 10 節和引擎端策略一起做。
+
+## 10. 下一階段：引擎端策略與 eager offload
+
+現在的分工：harness 依 tool 類別決定幾秒後 demote（`residency.py` 的 `tool_delay`）；計時在 harness（`tool`）或引擎的 Rust 控制層（`engine-tool`）；C++ scheduler 只執行 demote。下一階段改成 **client 只回報事實，引擎決策**。
+
+只把 `tool_delay` 搬進引擎，決策不會變，數字也一樣。下一階段要做的是引擎才做得到的事：
+
+| 引擎端策略 | 需要的資訊（只有引擎有） |
+| --- | --- |
+| 依記憶體壓力：還有空間就不動；快滿了就趁等待期間 eager offload，把 block 寫到 Host 和 Disk | Device、Host 的占用，寫出頻寬 |
+| 閒置 agent 之間依「預計多久回來」排淘汰順序，取代 demote 的「有／沒有」 | 類別、已經等了多久、這個類別的等待時間分布，以及所有 client 的 agent |
+| 線上統計每個類別的等待時間，自動調 τ | 每個 owner 的 request 結束和下一個 request 到達的時間 |
+| 預計快回來時，先從 Disk 載回 | 同上 |
+
+閒置 agent 之間的排序是在近似「最久以後才會再用到的先擠掉」（Belady）；tool 類別是預測「多久以後再用到」的線索。
+
+**設計**
+
+- **client 回報什麼**：tool 開始時送「owner 開始等 <類別>」，有的話附上預估秒數；下一個 request 到達就代表等待結束。真實部署也可以由 server 從模型回覆解析 tool call，client 不用改；本實驗的 token 是隨機的，只能由 harness 回報。
+- **策略放在 Rust 控制層（ts-control）**：它讀時鐘和記憶體占用，再對 C++ scheduler 下確定的操作（demote、寫出、載回）。C++ scheduler 不讀時鐘：有多份同步的 scheduler 複本時，各自讀時鐘會做出不同的決定（`cache_demotion.rs`）。
+- **類別名稱**：各 agent 框架的 tool 名稱不同（`Bash`、`exec_command`、`shell`）。引擎用一份「名稱 → 類別」的設定，或由 client 先轉成統一的類別。
+- **順序**：回報和新 request 都在引擎同一個 event loop 依序處理，第 6 節第 14 項的 race 不再存在。
+
+**什麼時候做**：看第 9 節的結果。
+
+| GB10 結果 | 下一階段 |
+| --- | --- |
+| `disk:oracle` 明顯好於 `disk:tool` | 做：預測等待時間、排淘汰順序、預先載回 |
+| `evict_writeback_wait_s` 佔 TTFT 很多 | 做：eager offload 由引擎依記憶體壓力決定 |
+| 兩者都不成立 | 不做，現在的分工夠用 |
+
+任一項成立，就把引擎端策略和 eager offload 一起做。驗證沿用 E4 的矩陣和重置流程，新增 `disk:engine-policy` 設定，和 `disk:tool`、`disk:oracle` 比。
+
+**代價**：要改引擎介面（request 欄位或新的控制訊息）和 Rust 控制層；ts-control 在 Mac 上編不過，每次修改要靠 fork 的 Linux CI（約 18 分鐘）；fork 和 upstream 的差異變大。
+
+## 11. 風險與對策
+
+| 風險 | 對策 |
+| --- | --- |
+| unified memory 用光，整台機器卡死 | pool 用 `--kv-tokens` 固定；watchdog 設 8 GB 下限；window 期間不跑其他東西 |
+| kernel 在 sm_121 上跑不動（FlashInfer GDN decode、CuTe DSL conv1d、head_dim 256 的 Triton attention） | E0 的 kernel 檢查；前兩個改用 Triton override；attention 跑不動就要先修 kernel |
+| 引擎修正改到淘汰規則，可能弄壞其他情況 | C++ 測試含 sanitizers；E2 gate 3 驗證；`ended=true` 的行為不變 |
+| 128K context 跑不動或太慢 | G0 先驗證；失敗就退到初始 64K、上限 96K |
+| 新版 upstream 在 sm_121 上起不來 | 對照先前在 sm_121 上修過的問題逐項檢查 |
+| Host L2 太小導致讀回不完整 | E3 用 `--host-l2-gb 4` 驗證；必要時把 Host L2 加大、pool 縮小 |
+| SSD 空間或寫入量不夠 | E1 確認有 300 GB 以上空間；`--disk-write-mbps` 用 E1 的實測值 |
+| 和 CI runner 或其他人搶機器 | window 前和團隊協調，`docker ps` 確認沒有 job 在跑 |
+| 總時數約 117 小時 | 每一輪都是一張完整的表；可以分三個 window；`sweep.py` 中斷後從斷點繼續 |
+| 3 次重複之間有系統性漂移（溫度、SSD 越寫越慢） | 每個 run 前 TRIM、等降溫；每輪打亂順序；每個 run 的 `env.json` 記錄起始狀態 |
+| 重置需要 root | sweep 在 host 上用 sudo 跑，直接呼叫 `reset_env.py`；container 不是 privileged，但要關掉 seccomp 讓 io_uring 能用 |
+| 重置用 root 刪錯目錄 | 只清 `<disk root>/ts-disk`，而且 disk root 要有標記檔 `.agent-offload-disk-root` 才會動手 |

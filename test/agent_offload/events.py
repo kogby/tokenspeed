@@ -61,3 +61,14 @@ class Generation:
     finished_s: float
     # The arrival time of every output chunk, when the caller asked for them.
     chunk_times_s: list[float]
+
+
+@dataclass(frozen=True, slots=True)
+class EngineLoad:
+    """An engine's latest reported load."""
+
+    num_running: int
+    num_waiting: int
+    # Device KV pages that running requests hold.
+    kv_active_pages: int
+    kv_total_pages: int

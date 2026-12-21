@@ -25,7 +25,23 @@ times."""
 
 from __future__ import annotations
 
+import re
 import statistics
+
+# One ``label="value"`` pair of a sample key; values escape ``"`` and ``\``.
+_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+
+# Bytes a rank's Disk executor moved to (``direction="write"``) or from
+# (``direction="read"``) its file.
+DISK_IO_BYTES = "tokenspeed:disk_io_bytes_total"
+# Matched KV tokens past the last point a request could resume from, which
+# for a hybrid model is the last State checkpoint (docs/design/scheduler.md).
+PREFIX_UNRESUMABLE_KV_TOKENS = "tokenspeed:prefix_unresumable_kv_tokens_total"
+# Admitted prompt tokens loaded from Host L2, including what Disk supplied.
+PREFIX_HOST_HIT_TOKENS = "tokenspeed:prefix_host_hit_tokens_total"
+# Resident Device KV pages, reclaimable prefix entries included, over the
+# usable pages (0-1).
+KV_RESIDENT_USAGE = "tokenspeed:kv_cache_resident_usage_perc"
 
 
 def parse_metrics(text: str) -> dict[str, float]:
@@ -50,18 +66,21 @@ def metric_deltas(
     }
 
 
-def flat_name(key: str) -> str:
-    """A sample key as a column name: ``tokenspeed:disk_io_bytes_total{direction="read"}``
-    becomes ``disk_io_bytes_total.direction=read``."""
-    name, _, labels = key.removeprefix("tokenspeed:").partition("{")
-    labels = labels.rstrip("}").replace('"', "").replace(",", ".")
-    return f"{name}.{labels}" if labels else name
+def split_key(key: str) -> tuple[str, dict[str, str]]:
+    """A sample key's metric name and labels."""
+    name, _, labels = key.partition("{")
+    return name, dict(_LABEL.findall(labels))
 
 
-def disk_bytes(direction: str) -> str:
-    """The sample of the bytes a rank moved to (``write``) or from (``read``)
-    its Disk file."""
-    return f'tokenspeed:disk_io_bytes_total{{direction="{direction}"}}'
+def metric_total(samples: dict[str, float], name: str, **labels: str) -> float | None:
+    """The sum of the samples of ``name`` whose labels include ``labels``, or
+    None when the engine reported no such sample."""
+    values = []
+    for key, value in samples.items():
+        sample_name, sample_labels = split_key(key)
+        if sample_name == name and labels.items() <= sample_labels.items():
+            values.append(value)
+    return sum(values) if values else None
 
 
 def stall_ms(chunk_times_s: list[float], start_s: float, end_s: float) -> dict:

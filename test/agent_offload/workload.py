@@ -81,6 +81,29 @@ class Shape:
     max_gap_s: float
 
 
+def check_fits(
+    *,
+    agents: int,
+    sampled_agents: int,
+    seats: int,
+    kv_tokens: int,
+    context: int,
+    initial_context: int,
+    max_out: int,
+) -> None:
+    """Refuse a run the Device pool of ``kv_tokens`` tokens cannot hold."""
+    if not 1 <= agents <= sampled_agents:
+        raise ValueError("--agents must be between 1 and --sampled-agents")
+    if seats < 1:
+        raise ValueError("--seats must be positive")
+    # A seated agent must never wait on another for Device room: the
+    # retraction snapshot pool is off (tiers.py), so its request would abort.
+    if seats * context > kv_tokens:
+        raise ValueError("--kv-tokens must hold --seats full contexts (--context)")
+    if initial_context + max_out > context:
+        raise ValueError("an agent's first step must fit in --context")
+
+
 # The tools that replay each trace category; other categories sleep.
 TOOL_MIX = {"shell": ["spin", "stream", "pandas-small"], "read": ["spin"]}
 

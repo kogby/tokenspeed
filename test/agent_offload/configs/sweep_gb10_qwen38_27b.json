@@ -1,0 +1,38 @@
+{
+  "image": "agent-offload:gb10",
+  "model_dir": null,
+  "trace_db": null,
+  "tool_costs": null,
+  "baseline": null,
+  "disk_root": null,
+  "cache_dir": null,
+  "engine_config": "test/agent_offload/configs/gb10_qwen38_27b.json",
+  "runs": [
+    "none:lru",
+    "disk:lru",
+    "none:resident",
+    "disk:tool",
+    "disk:engine-tool",
+    "disk:oracle"
+  ],
+  "agents": [2, 4, 8, 12, 16],
+  "max_seats": 4,
+  "rounds": 3,
+  "run_timeout_s": 21600,
+  "run_args": {
+    "kv-tokens": null,
+    "initial-context": 98304,
+    "context": 131072,
+    "max-out": 256,
+    "requests-per-agent": 1,
+    "seed": 0,
+    "tau-s": 2.0,
+    "warm-lead-s": 1.0,
+    "metrics-port": 18090,
+    "host-l2-gb": 12,
+    "disk-gb": 256,
+    "disk-io": "io_uring",
+    "disk-write-mbps": null,
+    "mem-floor-gb": 8.0
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--language-model-only",
+    "--attention-backend", "triton",
+    "--kv-cache-dtype", "bfloat16",
+    "--max-model-len", "131072",
+    "--max-num-seqs", "4"
+  ],
+  "env": {}
+}
