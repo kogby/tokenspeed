@@ -155,7 +155,8 @@ class PlatformInfo:
     # Compute
     sm_count: int  # Streaming multiprocessors (or CUs)
     max_threads_per_sm: int
-    max_shared_memory_per_sm: int  # Bytes
+    # The most shared memory (LDS) one block can use, opt-in included; bytes.
+    max_shared_memory_per_sm: int
 
     # Features (string-based for extensibility)
     sm_features: frozenset[str] = frozenset()  # Determined by compute capability
@@ -619,7 +620,7 @@ def _detect_cuda_platform() -> PlatformInfo:
         memory_bandwidth=_estimate_bandwidth(props),
         sm_count=props.multi_processor_count,
         max_threads_per_sm=getattr(props, "max_threads_per_multi_processor", 0),
-        max_shared_memory_per_sm=getattr(props, "max_shared_memory_per_block", 0),
+        max_shared_memory_per_sm=props.shared_memory_per_block_optin,
         sm_features=sm_features,
         runtime_features=runtime_features,
         interconnect=interconnect,

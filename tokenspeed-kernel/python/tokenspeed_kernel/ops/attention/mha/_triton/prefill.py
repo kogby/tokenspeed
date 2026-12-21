@@ -374,29 +374,29 @@ def prefill_attention_fwd(
         num_warps = 4
 
     else:
-        if platform.is_hopper_plus:
+        # The tiles follow the shared memory one block can use: about 100 KiB
+        # on sm86, sm89 and sm12x, 160 KiB or more on sm80, sm90 and sm10x.
+        if not platform.is_ampere_plus:
+            BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
+        elif platform.max_shared_memory_per_sm < 160 * 1024:
+            if Lq <= 128:
+                BLOCK_M, BLOCK_N = (64, 128)
+            elif Lq <= 256:
+                BLOCK_M, BLOCK_N = (64, 64)
+            else:
+                BLOCK_M, BLOCK_N = (32, 32)
+        elif platform.is_hopper_plus:
             if Lq <= 256:
                 BLOCK_M, BLOCK_N = (128, 64)
             else:
                 BLOCK_M, BLOCK_N = (32, 64)
-        elif platform.is_ampere_plus:
-            # sm86/sm89 has a much smaller shared memory size (100K) than sm80 (160K)
-            if platform.arch_version.minor == 9 or platform.arch_version.minor == 6:
-                if Lq <= 128:
-                    BLOCK_M, BLOCK_N = (64, 128)
-                elif Lq <= 256:
-                    BLOCK_M, BLOCK_N = (64, 64)
-                else:
-                    BLOCK_M, BLOCK_N = (32, 32)
-            else:
-                if Lq <= 128:
-                    BLOCK_M, BLOCK_N = (128, 128)
-                elif Lq <= 256:
-                    BLOCK_M, BLOCK_N = (64, 64)
-                else:
-                    BLOCK_M, BLOCK_N = (32, 64)
         else:
-            BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
+            if Lq <= 128:
+                BLOCK_M, BLOCK_N = (128, 128)
+            elif Lq <= 256:
+                BLOCK_M, BLOCK_N = (64, 64)
+            else:
+                BLOCK_M, BLOCK_N = (32, 64)
 
         num_warps = 4 if Lk <= 64 else 8
 

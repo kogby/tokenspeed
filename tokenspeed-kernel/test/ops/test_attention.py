@@ -187,8 +187,11 @@ def test_mha_prefill_lse(
     [(True, False), (False, False), (True, True)],
     ids=["causal", "noncausal", "custom-future"],
 )
+# 256 is Qwen3.5's full-attention head size; its tiles must fit the shared
+# memory of the device's blocks (about 100 KiB on sm86, sm89 and sm12x).
+@pytest.mark.parametrize("head_dim", [64, 256], ids=["d64", "d256"])
 def test_mha_prefill_triton_window_bounds(
-    device: str, require, is_causal: bool, use_custom_mask: bool
+    device: str, require, is_causal: bool, use_custom_mask: bool, head_dim: int
 ) -> None:
     from tokenspeed_kernel.ops.attention.mha._triton.prefill import (
         prefill_attention_fwd,
@@ -199,8 +202,8 @@ def test_mha_prefill_triton_window_bounds(
     query_len, prefix_len, window_left, page_size = 257, 577, 511, 64
     kv_len = prefix_len + query_len
     num_pages = (kv_len + page_size - 1) // page_size
-    q = _randn((query_len, 4, 64), device=device, dtype=torch.bfloat16)
-    k = _randn((num_pages * page_size, 2, 64), device=device, dtype=q.dtype)
+    q = _randn((query_len, 4, head_dim), device=device, dtype=torch.bfloat16)
+    k = _randn((num_pages * page_size, 2, head_dim), device=device, dtype=q.dtype)
     v = _randn(k.shape, device=device, dtype=q.dtype)
     out = torch.empty_like(q)
     page_table = torch.arange(num_pages - 1, -1, -1, device=device, dtype=torch.int32)
@@ -219,8 +222,8 @@ def test_mha_prefill_triton_window_bounds(
         k_extend=k,
         v_extend=v,
         o_extend=out,
-        k_buffer=k.view(num_pages, page_size, 2, 64).flip(0).flatten(0, 1),
-        v_buffer=v.view(num_pages, page_size, 2, 64).flip(0).flatten(0, 1),
+        k_buffer=k.view(num_pages, page_size, 2, head_dim).flip(0).flatten(0, 1),
+        v_buffer=v.view(num_pages, page_size, 2, head_dim).flip(0).flatten(0, 1),
         cu_seqlens_q=torch.tensor([0, query_len], device=device, dtype=torch.int32),
         cache_seqlens=torch.tensor([kv_len], device=device, dtype=torch.int32),
         custom_mask=mask if use_custom_mask else None,
