@@ -49,6 +49,7 @@ def completed_result(
     *,
     serving_compiles: tuple[int, float] | None,
     grammar_terminated_at: list[int] | None,
+    write_back_fence_seconds: float | None,
 ) -> tuple:
     """Export a landed forward in the Rust host's positional result layout.
 
@@ -113,4 +114,5 @@ def completed_result(
             if results.output_request_ends is not None
             else None
         ),
+        write_back_fence_seconds,
     )

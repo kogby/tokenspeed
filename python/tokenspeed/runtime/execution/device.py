@@ -924,6 +924,15 @@ class DeviceHandle:
             self._completed_replay_retirement = retirement_id
         return self._completed_replay_retirement
 
+    def write_back_fence_seconds(self) -> float | None:
+        """Seconds the stream-ordered L2 write-backs have held back their plans.
+
+        None without an L2 executor that times them; event queries only.
+        """
+        if self._l2 is None:
+            return None
+        return self._l2.write_back_fence_seconds()
+
     def poll_cache_observations(self) -> tuple[list[dict], int]:
         """Drain completed CPU diagnostics only; no event query or device work."""
         if self._l2 is None:
@@ -2594,6 +2603,9 @@ def build_device_side(
             kvp_rank=server_args.mapping.attn.kvp_rank,
             nprocs_per_node=server_args.mapping.nprocs_per_node,
             cache_observation_capacity=cache_observation_capacity,
+            # The rank that reports the engine metrics (rust_host's
+            # engine_metrics) exports the write-back fence time.
+            time_write_back_fences=server_args.enable_metrics and attn_tp_rank == 0,
             world_cpu_group=cpu_group,
         )
     elif attn_tp_rank == 0:

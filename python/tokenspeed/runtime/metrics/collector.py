@@ -52,6 +52,8 @@ class EngineMetrics:
         # forward, so each round adds the difference.
         self._exported_serving_compiles = 0
         self._exported_serving_compile_seconds = 0.0
+        # None until the data plane's first report.
+        self._exported_write_back_fence_seconds: float | None = None
 
         factory = MetricFactory(
             enabled=enabled,
@@ -206,6 +208,15 @@ class EngineMetrics:
             documentation=(
                 "Wall time spent in Triton and CuTe DSL kernel compilations "
                 "after startup."
+            ),
+            labelnames=labelnames,
+        )
+        self.cache_write_back_fence_seconds = factory.counter(
+            name="tokenspeed:cache_write_back_fence_seconds",
+            documentation=(
+                "Device time the plans waited for stream-ordered Host "
+                "write-backs (the evicted pages' stores under the write-back "
+                "policy) beyond the forwards they already waited on."
             ),
             labelnames=labelnames,
         )
@@ -589,6 +600,19 @@ class EngineMetrics:
         )
         self._exported_serving_compiles = stats.serving_compiles
         self._exported_serving_compile_seconds = stats.serving_seconds
+
+    def record_write_back_fence(self, seconds: float) -> None:
+        """Export the growth of the data plane's write-back fence total; the
+        first report creates the series, at zero when nothing waited yet."""
+        if not self.enabled:
+            return
+        exported = self._exported_write_back_fence_seconds
+        if exported is not None and seconds <= exported:
+            return
+        self.cache_write_back_fence_seconds.labels(**self.labels).inc(
+            seconds - (0.0 if exported is None else exported)
+        )
+        self._exported_write_back_fence_seconds = seconds
 
     def record_nan_abort(self) -> None:
         if not self.enabled:

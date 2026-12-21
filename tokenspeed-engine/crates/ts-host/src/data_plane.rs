@@ -1190,6 +1190,7 @@ type Completed = (
     )>,
     Option<Py<PyAny>>,
     Option<Vec<i32>>,
+    Option<f64>,
 );
 
 /// A launched forward's results, once they landed.
@@ -1205,6 +1206,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         logprobs,
         output_token_cumulative_probs,
         request_ends,
+        write_back_fence_seconds,
     ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
     let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
         logprobs.unwrap_or_default();
@@ -1222,6 +1224,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         request_ends,
         next_input_ids,
         serving_compiles,
+        write_back_fence_seconds,
         grammar_terminated_at,
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
         input_top_logprobs: input_top_logprobs.map(top).transpose()?,

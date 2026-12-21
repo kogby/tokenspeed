@@ -4503,6 +4503,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 shared_l2.forward_landed()?;
             }
             let serving_compiles = result.serving_compiles;
+            let write_back_fence_seconds = result.write_back_fence_seconds;
             let result = self.adopt_last_stage(result)?;
             let Committed {
                 events: committed_events,
@@ -4512,7 +4513,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } = self
                 .outputs
                 .commit(&batch, input_logprobs.as_ref(), &result)?;
-            self.record_commit(stats, serving_compiles);
+            self.record_commit(stats, serving_compiles, write_back_fence_seconds);
             if batch.num_extends == 0 {
                 self.batch_logger.record_decode(&result.output_lengths);
             }
@@ -4582,7 +4583,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     }
 
     /// A commit's counts, into the metrics.
-    fn record_commit(&mut self, stats: CommitStats, serving_compiles: Option<(u64, f64)>) {
+    fn record_commit(
+        &mut self,
+        stats: CommitStats,
+        serving_compiles: Option<(u64, f64)>,
+        write_back_fence_seconds: Option<f64>,
+    ) {
         let Some(metrics) = self.metrics.as_mut() else {
             return;
         };
@@ -4598,6 +4604,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         if let Some((compiles, seconds)) = serving_compiles {
             metrics.record_jit_compiles(compiles, seconds);
+        }
+        if let Some(seconds) = write_back_fence_seconds {
+            metrics.record_write_back_fence(seconds);
         }
     }
 

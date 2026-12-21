@@ -117,6 +117,7 @@ def _run_scenario() -> None:
             serving_seconds=0.5,
         )
     )
+    engine.record_write_back_fence(0.25)
     engine.record_nan_abort()
     engine.record_capacity_abort()
     engine.record_preemptions(2)

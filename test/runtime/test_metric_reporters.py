@@ -161,6 +161,31 @@ def test_dual_scheduler_snapshot_and_compile_deltas():
     )
 
 
+def test_write_back_fence_exports_a_first_zero_and_then_the_growth():
+    sink = ListSink()
+    registry = CollectorRegistry()
+    metrics = EngineMetrics(
+        LABELS,
+        enabled=True,
+        reporters=["prometheus", "test_reporter"],
+        event_sink=sink,
+        registry=registry,
+    )
+    for total in (0.0, 0.25, 0.25, 1.5):
+        metrics.record_write_back_fence(total)
+    assert [(e.metric, e.operation, e.value) for e in sink.events] == [
+        ("tokenspeed:cache_write_back_fence_seconds_total", "inc", 0.0),
+        ("tokenspeed:cache_write_back_fence_seconds_total", "inc", 0.25),
+        ("tokenspeed:cache_write_back_fence_seconds_total", "inc", 1.25),
+    ]
+    assert (
+        registry.get_sample_value(
+            "tokenspeed:cache_write_back_fence_seconds_total", LABELS
+        )
+        == 1.5
+    )
+
+
 @pytest.mark.parametrize(
     "reporters", [["test_reporter"], ["prometheus", "test_reporter"]]
 )

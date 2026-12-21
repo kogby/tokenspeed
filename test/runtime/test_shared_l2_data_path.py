@@ -766,6 +766,8 @@ def test_a_pool_rank_runs_no_other_host_cache_op(ranks):
     reader.executor.submit_write_backs(
         [LoadBackOp(1, [])], prerequisite_stream=None, fence_stream=None
     )
+    # So there is no write-back fence to time either.
+    assert reader.executor.write_back_fence_seconds() is None
     # Nor a restore from a snapshot pool, which a pool rank does not have.
     restore = RestoreOp(
         op_id=2,

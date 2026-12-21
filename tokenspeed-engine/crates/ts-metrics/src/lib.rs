@@ -668,6 +668,7 @@ pub struct EngineMetrics {
     spec_decode_num_drafts: Metric,
     jit_serving_compiles: Metric,
     jit_serving_compile_seconds: Metric,
+    cache_write_back_fence_seconds: Metric,
     num_nan_aborted_requests: Metric,
     num_capacity_aborted_requests: Metric,
     num_preemptions: Metric,
@@ -724,6 +725,8 @@ pub struct EngineMetrics {
     /// Serving-time compile totals already exported.
     exported_compiles: u64,
     exported_compile_seconds: f64,
+    /// None until the data plane's first report.
+    exported_write_back_fence_seconds: Option<f64>,
 }
 
 impl EngineMetrics {
@@ -927,6 +930,14 @@ impl EngineMetrics {
                 exporter,
                 "tokenspeed:jit_serving_compile_seconds",
                 "Wall time spent in Triton and CuTe DSL kernel compilations after startup.",
+                names,
+            ),
+            cache_write_back_fence_seconds: Metric::counter(
+                exporter,
+                "tokenspeed:cache_write_back_fence_seconds",
+                "Device time the plans waited for stream-ordered Host write-backs (the evicted \
+                 pages' stores under the write-back policy) beyond the forwards they already \
+                 waited on.",
                 names,
             ),
             num_nan_aborted_requests: Metric::counter(
@@ -1263,6 +1274,7 @@ impl EngineMetrics {
             ),
             exported_compiles: 0,
             exported_compile_seconds: 0.0,
+            exported_write_back_fence_seconds: None,
         }
     }
 
@@ -1377,6 +1389,20 @@ impl EngineMetrics {
         );
         self.exported_compiles = serving_compiles;
         self.exported_compile_seconds = serving_seconds;
+    }
+
+    /// The data plane's write-back fence total (seconds the plans waited for
+    /// stream-ordered Host write-backs); exports what it gained since the
+    /// last call. The first report creates the series, at zero when nothing
+    /// waited yet, so a rank that times its fences always exports one.
+    pub fn record_write_back_fence(&mut self, seconds: f64) {
+        let exported = self.exported_write_back_fence_seconds;
+        if exported.is_some_and(|exported| seconds <= exported) {
+            return;
+        }
+        self.cache_write_back_fence_seconds
+            .inc(&self.labels(), seconds - exported.unwrap_or(0.0));
+        self.exported_write_back_fence_seconds = Some(seconds);
     }
 
     /// A request the NaN guard terminated.

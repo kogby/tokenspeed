@@ -56,7 +56,7 @@ class CpuResultPlane:
     def complete(self, launched):
         cpu = time.thread_time_ns()
         wall = time.perf_counter_ns()
-        result = completed_result(self.results, serving_compiles=None, grammar_terminated_at=None)
+        result = completed_result(self.results, serving_compiles=None, grammar_terminated_at=None, write_back_fence_seconds=None)
         self.last_wall_ns = time.perf_counter_ns() - wall
         self.last_cpu_ns = time.thread_time_ns() - cpu
         return result

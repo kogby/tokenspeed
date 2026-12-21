@@ -1212,8 +1212,10 @@ class HostDataPlane:
         grammar; and, when the forward computed any, its planned prompt
         rows' logprobs, their top-k alternatives and the prefill rows'
         sampled-token alternatives (values and ids each), None for those it
-        did not. Numeric logprob buffers retain CPU storage while Rust copies
-        them into owned vectors; no per-element Python list is built."""
+        did not; and, when the host exports metrics, the seconds the
+        stream-ordered L2 write-backs have held back their plans so far.
+        Numeric logprob buffers retain CPU storage while Rust copies them
+        into owned vectors; no per-element Python list is built."""
         results = dispatched.results
         results.sync()
         compiles = compile_stats() if self._report_compiles else None
@@ -1225,6 +1227,7 @@ class HostDataPlane:
                 else None
             ),
             grammar_terminated_at=resolve_grammar_completion(results),
+            write_back_fence_seconds=self._device.write_back_fence_seconds(),
         )
 
     def note_committed(self, dispatched: _Dispatched) -> None:

@@ -2425,6 +2425,7 @@ class TestCompactLayoutRoundTripTest:
         arena=None,
         snapshot_pool=NO_POOL,
         slot_state_exporters=None,
+        time_write_back_fences=False,
     ):
         """Build one rank's HostCacheExecutor over ``layout``.
 
@@ -2454,6 +2455,7 @@ class TestCompactLayoutRoundTripTest:
                 nprocs_per_node=1,
                 world_cpu_group=None,
                 block_alignment=1,
+                time_write_back_fences=time_write_back_fences,
             )
         self.executor_cleanup.callback(executor.shutdown)
         return executor, pool, draft_pool
@@ -2670,6 +2672,73 @@ class TestCompactLayoutRoundTripTest:
         assert torch.equal(
             device[16:20].cpu(), torch.full((4,), 0xEE, dtype=torch.uint8)
         )
+
+    @pytest.mark.parametrize("held", ["execution_stream", "write_stream"])
+    def test_write_back_fence_time_excludes_the_forward_and_counts_queued_copies(
+        self, held
+    ):
+        """The fence time of a stream-ordered store is what it adds past the
+        forwards it follows: a store behind a held forward adds only its
+        copy, a store behind a held write stream adds the wait as well."""
+        torch = self.torch
+        device = torch.zeros((128,), dtype=torch.uint8, device="cuda")
+        layout = self._single_group_layout(
+            device, self.CacheField("layer.0.k", 0, 8, 8, 4)
+        )
+        executor, _, _ = self._make_executor(
+            layout, io_backend="direct", kvp_rank=0, time_write_back_fences=True
+        )
+        untimed, _, _ = self._make_executor(layout, io_backend="direct", kvp_rank=0)
+        assert untimed.write_back_fence_seconds() is None
+        execution_stream = torch.cuda.Stream()
+        fence_stream = torch.cuda.current_stream()
+
+        class WriteBackOp:
+            # Cache.WriteBackOp has no Python constructor.
+            def __init__(self, op_id: int) -> None:
+                self.op_ids = [op_id]
+                self.group_ids = [[0]]
+                self.src_pages = [[1]]
+                self.dst_pages = [[2]]
+                self.source_pinned = [False]
+
+        def submit(op_id: int) -> None:
+            with patch.object(self.executor_module.Cache, "WriteBackOp", WriteBackOp):
+                executor.submit_write_backs(
+                    [WriteBackOp(op_id)],
+                    prerequisite_stream=execution_stream,
+                    fence_stream=fence_stream,
+                )
+
+        # A first store loads what a first launch loads, outside the window.
+        submit(6)
+        torch.cuda._sleep(1000)
+        torch.cuda.synchronize()
+        assert [int(event.op_id) for event in executor.poll_results()] == [6]
+        before = executor.write_back_fence_seconds()
+
+        held_stream = (
+            execution_stream if held == "execution_stream" else executor.write_stream
+        )
+        held_start = torch.cuda.Event(enable_timing=True)
+        held_end = torch.cuda.Event(enable_timing=True)
+        held_start.record(held_stream)
+        with torch.cuda.stream(held_stream):
+            torch.cuda._sleep(200_000_000)
+        held_end.record(held_stream)
+        submit(7)
+        torch.cuda.synchronize()
+        assert [int(event.op_id) for event in executor.poll_results()] == [7]
+
+        held_s = held_start.elapsed_time(held_end) / 1000
+        fence_s = executor.write_back_fence_seconds() - before
+        if held == "execution_stream":
+            # The plan waits for that forward anyway; the copy is tiny.
+            assert 0 <= fence_s < held_s / 20
+        else:
+            # Also what fails if the fence were timed after the fence stream
+            # waited on the copy: that would read zero.
+            assert fence_s == pytest.approx(held_s, rel=0.1)
 
     @pytest.mark.parametrize("io_backend", ["kernel", "direct"])
     @pytest.mark.parametrize("held", ["write_stream", "execution_stream"])

@@ -62,8 +62,10 @@ from test.agent_offload.engine import Engine
 from test.agent_offload.events import EventLog
 from test.agent_offload.metrics import (
     DISK_IO_BYTES,
+    NUM_PREEMPTIONS,
     PREFIX_HOST_HIT_TOKENS,
     PREFIX_UNRESUMABLE_KV_TOKENS,
+    WRITE_BACK_FENCE_SECONDS,
     metric_deltas,
     metric_total,
 )
@@ -231,6 +233,9 @@ async def measure(
         "prefix_unresumable_kv_tokens": metric_total(
             grown, PREFIX_UNRESUMABLE_KV_TOKENS
         ),
+        # None without Host L2 (device tier): nothing is written back.
+        "evict_writeback_wait_s": metric_total(grown, WRITE_BACK_FENCE_SECONDS),
+        "preemptions": metric_total(grown, NUM_PREEMPTIONS),
     }
 
 

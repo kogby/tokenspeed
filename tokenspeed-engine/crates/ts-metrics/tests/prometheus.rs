@@ -77,6 +77,7 @@ fn run_scenario(directory: &Path) -> Arc<Exporter> {
     engine.observe_request_spec_decode_accept_length(2.0);
     engine.observe_request_spec_decode_accept_length(3.0);
     engine.record_jit_compiles(2, 0.5);
+    engine.record_write_back_fence(0.25);
     engine.record_nan_abort();
     engine.record_capacity_abort();
     engine.record_preemptions(2);
@@ -162,6 +163,39 @@ fn render(directory: &Path) -> Option<String> {
         panic!("rendering failed:\n{stderr}");
     }
     Some(String::from_utf8(rendered.stdout).unwrap())
+}
+
+#[test]
+fn write_back_fence_exports_the_growth_of_the_data_plane_total() {
+    let directory = scratch_dir("write-back-fence");
+    let exporter = Exporter::new(&MetricsConfig {
+        prometheus_dir: Some(directory.clone()),
+        relay_endpoint: None,
+    })
+    .unwrap();
+    let mut engine = EngineMetrics::new(
+        &exporter,
+        &EngineLabels {
+            model_name: "m".to_owned(),
+            app_key: String::new(),
+            dp_rank: 0,
+        },
+    );
+    let sample = "tokenspeed:cache_write_back_fence_seconds_total{app_key=\"\",dp_rank=\"0\",model_name=\"m\"}";
+    // The first report creates the series though nothing waited yet.
+    engine.record_write_back_fence(0.0);
+    let Some(text) = render(&directory) else {
+        return;
+    };
+    assert!(text.contains(&format!("{sample} 0.0\n")), "{text}");
+    // The data plane reports a running total at every commit: an unchanged
+    // total exports nothing, and the counter ends at the last total.
+    for total in [0.25, 0.25, 1.5] {
+        engine.record_write_back_fence(total);
+    }
+    let text = render(&directory).unwrap();
+    assert!(text.contains(&format!("{sample} 1.5\n")), "{text}");
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

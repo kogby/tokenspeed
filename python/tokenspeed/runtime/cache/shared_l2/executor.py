@@ -349,6 +349,10 @@ class SharedL2LoadExecutor:
             first_ready_word += num_layers
             tracker.set_consumers(load_index)
 
+    def write_back_fence_seconds(self) -> None:
+        """None: a shared L2 rank has no write-back to time."""
+        return None
+
     def fence_pending_transfers(self, fence_stream) -> None:
         """No-op: shared L2 reads run off-SM over RDMA without a stream fence.
 

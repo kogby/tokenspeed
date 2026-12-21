@@ -109,6 +109,11 @@ pub struct ForwardResult {
     /// so far, when the engine exports metrics; this rank's own, so not
     /// shared across a pipeline.
     pub serving_compiles: Option<(u64, f64)>,
+    /// The seconds this rank's plans have waited so far for stream-ordered
+    /// Host write-backs beyond the forwards ahead of them, when the engine
+    /// exports metrics and has an L2 tier; this rank's own, like
+    /// `serving_compiles`.
+    pub write_back_fence_seconds: Option<f64>,
     /// Where the data plane advanced the grammar matchers (the capturable
     /// path): per row, the index of the kept token that ended its grammar,
     /// or -1. `None` when the commit advances them.
@@ -202,6 +207,7 @@ impl ForwardResult {
             request_ends,
             next_input_ids,
             serving_compiles: None,
+            write_back_fence_seconds: None,
             grammar_terminated_at,
             input_token_logprobs,
             // A pipeline computes no alternatives: the ingress refuses them.
@@ -2597,6 +2603,7 @@ mod tests {
             request_ends: Some(vec![0; lengths.len()]),
             next_input_ids: None,
             serving_compiles: None,
+            write_back_fence_seconds: None,
             grammar_terminated_at: None,
             input_token_logprobs: None,
             input_top_logprobs: None,

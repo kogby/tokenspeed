@@ -1030,8 +1030,18 @@ completion event before the zeroing is enqueued — the zeroing, load-backs,
 forwards and RDMA triggers behind it inherit the fence (the forward by
 waiting on the default stream in its prologue; that wait is one-way, the
 zeroing's and the writeback's own waits are what order the default and write
-streams behind the forwards). A load-back's prerequisite stream is the
-default stream, where its start event is recorded rather than on whatever
+streams behind the forwards). With engine metrics, the executor times what
+that fence costs the plan (`cache/transfer/fence_wait.py`): the plan's work
+waits anyway for the forwards on the prerequisite stream and for the fence
+stream's earlier work, so a probe stream waits on both, records a gate
+event, waits on the stream-ordered L2 rows' completion event and records a
+done event; the span between them is the time the copy, and anything queued
+ahead of it on the write stream, held the plan back. The probe runs no work
+and nothing waits on it, so it changes no order. The snapshot leg is not
+timed. Each commit reports the running total, read from completed events
+only, and the control plane exports its growth as
+`tokenspeed:cache_write_back_fence_seconds`. A load-back's prerequisite
+stream is the default stream, where its start event is recorded rather than on whatever
 stream is current. Load-back destinations are never zeroed, and an abort
 frees its request's blocks while that request's forward may still be in
 flight, so the device handle orders the default stream behind the

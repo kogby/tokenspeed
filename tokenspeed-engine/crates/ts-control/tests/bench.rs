@@ -78,6 +78,7 @@ fn result(tokens: &[i32], lengths: &[i32]) -> ForwardResult {
         request_ends: None,
         next_input_ids: None,
         serving_compiles: None,
+        write_back_fence_seconds: None,
         grammar_terminated_at: None,
         input_token_logprobs: None,
         input_top_logprobs: None,

@@ -54,6 +54,11 @@ end, so the GPU keeps its beginning and the Host the rest, and a later
 prompt resumes from both. The cost: a step that evicts must finish copying
 the evicted pages to the Host before its forward pass can write over them,
 so the copy adds to that step's time.
+With `--enable-metrics`, `tokenspeed:cache_write_back_fence_seconds_total`
+counts that cost: the device time the steps' work waited for those copies
+beyond the forward passes it already waited on, including a wait behind
+earlier copies to the Host. It also counts a retraction image's copy of
+hash-complete pages to Host L2, which is ordered the same way.
 
 With local `write_back`, LRU and a cacheable State group, the optional
 `--kvstore-evict-tail-checkpoints-first` ranks dirty Host-only partial-page

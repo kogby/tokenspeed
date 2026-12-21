@@ -117,7 +117,10 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
     )
     result.sync()
     exported = completed_result(
-        result, serving_compiles=(3, 0.25), grammar_terminated_at=[2]
+        result,
+        serving_compiles=(3, 0.25),
+        grammar_terminated_at=[2],
+        write_back_fence_seconds=0.125,
     )
     assert event.waits == 1
     assert exported[:2] == ([7], [1])
@@ -133,7 +136,8 @@ def test_completed_result_exports_every_column_after_the_copy_lands():
     gc.collect()
     assert exported[8].tolist() == [0.875]
     assert exported[9] == [1]
-    assert len(exported) == 10
+    assert exported[10] == 0.125
+    assert len(exported) == 11
 
 
 def test_completed_result_keeps_absent_columns_absent():
@@ -142,9 +146,12 @@ def test_completed_result_keeps_absent_columns_absent():
         output_lengths=torch.tensor([1], dtype=torch.int32, device="cpu"),
     )
     exported = completed_result(
-        result, serving_compiles=None, grammar_terminated_at=None
+        result,
+        serving_compiles=None,
+        grammar_terminated_at=None,
+        write_back_fence_seconds=None,
     )
-    assert exported == ([7], [1], None, None, None, None, None, None, None, None)
+    assert exported == ([7], [1], None, None, None, None, None, None, None, None, None)
 
 
 def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
@@ -157,7 +164,10 @@ def test_completed_result_exports_owned_binary_rows_with_their_sampled_scores():
         full_vocab_logprobs=sampled,
     )
     exported = completed_result(
-        result, serving_compiles=None, grammar_terminated_at=None
+        result,
+        serving_compiles=None,
+        grammar_terminated_at=None,
+        write_back_fence_seconds=None,
     )[7][3]
     assert exported[0].tolist() == sampled.tolist()
     assert exported[1].tobytes() == packed.numpy().astype("<i4", copy=False).tobytes()
@@ -175,7 +185,12 @@ def test_completed_result_rejects_mismatched_binary_columns(score_rows, packed_r
         full_vocab_logprobs=torch.zeros(score_rows, dtype=torch.float32),
     )
     with pytest.raises(ValueError, match="different lengths"):
-        completed_result(result, serving_compiles=None, grammar_terminated_at=None)
+        completed_result(
+            result,
+            serving_compiles=None,
+            grammar_terminated_at=None,
+            write_back_fence_seconds=None,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA for D2H")

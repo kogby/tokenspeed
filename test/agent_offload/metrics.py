@@ -42,6 +42,14 @@ PREFIX_HOST_HIT_TOKENS = "tokenspeed:prefix_host_hit_tokens_total"
 # Resident Device KV pages, reclaimable prefix entries included, over the
 # usable pages (0-1).
 KV_RESIDENT_USAGE = "tokenspeed:kv_cache_resident_usage_perc"
+# Device seconds the engine's steps waited for the stream-ordered copies of
+# evicted pages to Host L2 (write_back policy) beyond the forwards they
+# waited on anyway; a retraction image's L2 copy counts too. Present on an
+# engine with Host L2 and metrics, from its first forward.
+WRITE_BACK_FENCE_SECONDS = "tokenspeed:cache_write_back_fence_seconds_total"
+# Requests a capacity retraction suspended; zero means the fence time above
+# is all eviction.
+NUM_PREEMPTIONS = "tokenspeed:num_preemptions_total"
 
 
 def parse_metrics(text: str) -> dict[str, float]:

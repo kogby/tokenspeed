@@ -90,6 +90,7 @@ from tokenspeed.runtime.cache.l2.sizing import (
     gigabytes_to_lcm_blocks,
     resolve_retraction_pool,
 )
+from tokenspeed.runtime.cache.transfer.fence_wait import WriteBackFenceTimer
 from tokenspeed.runtime.cache.transfer.lanes import (
     CompletionQueue,
     HostTransferLane,
@@ -320,6 +321,7 @@ class HostCacheExecutor:
         nprocs_per_node: int,
         world_cpu_group,
         cache_observation_capacity: int = 0,
+        time_write_back_fences: bool = False,
     ):
         """
         Args:
@@ -363,8 +365,16 @@ class HostCacheExecutor:
             cache_observation_capacity: Maximum completed CPU observations
                 retained between polls. Zero disables optional diagnostics;
                 overflow reports a loss without changing scheduler ACKs.
+            time_write_back_fences: Whether to measure how long the
+                stream-ordered L2 write-backs hold back the plan behind
+                them (``write_back_fence_seconds``), for the engine metrics.
         """
         self._cache_observations = CompletedObservations(cache_observation_capacity)
+        self._write_back_fence_timer: WriteBackFenceTimer | None = (
+            WriteBackFenceTimer(device_module)
+            if time_write_back_fences and l2_tier
+            else None
+        )
         self._next_copy_batch_id: int = 0
         if io_backend not in ("direct", "kernel"):
             raise ValueError(f"unsupported KVStore IO backend {io_backend!r}")
@@ -1021,6 +1031,14 @@ class HostCacheExecutor:
                 lane=self._ordered_write_lane,
                 prerequisite_stream=prerequisite_stream,
             )
+            if fence is not None and self._write_back_fence_timer is not None:
+                # The L2 rows only: they are the evicted pages' stores (and a
+                # retraction image's L2 leg); the snapshot leg is not timed.
+                self._write_back_fence_timer.measure(
+                    prerequisite_stream=prerequisite_stream,
+                    fence_stream=fence_stream,
+                    copy_finish=fence,
+                )
             if snapshot_ops:
                 # Recorded after the ordered L2 rows on the same stream, so
                 # waiting on it waits on both legs.
@@ -1997,6 +2015,17 @@ class HostCacheExecutor:
                 with self._ack_lock:
                     self._complete_observations(ack)
         return results
+
+    def write_back_fence_seconds(self) -> float | None:
+        """Seconds the stream-ordered L2 write-backs have held back their plans.
+
+        Summed over the write-backs whose copy has finished; event queries
+        only, never waits. None unless the executor was built with
+        ``time_write_back_fences``.
+        """
+        if self._write_back_fence_timer is None:
+            return None
+        return self._write_back_fence_timer.total_seconds()
 
     def poll_cache_observations(self) -> tuple[list[dict], int]:
         """Drain bounded CPU completion metadata and losses after the ACK poll.

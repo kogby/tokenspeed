@@ -1,4 +1,5 @@
 # HELP tokenspeed:cache_hit_tokens_total Prompt tokens of finished requests served from the prefix cache.
+# HELP tokenspeed:cache_write_back_fence_seconds_total Device time the plans waited for stream-ordered Host write-backs (the evicted pages' stores under the write-back policy) beyond the forwards they already waited on.
 # HELP tokenspeed:completion_tokens_total Output tokens of requests that ended, including a prefill role's bootstrap token.
 # HELP tokenspeed:decode_prefix_cache_hit_ratio Decode-local admission cache hits divided by prompt tokens, weighted by prompt tokens.
 # HELP tokenspeed:decode_prefix_hit_tokens_total Prompt tokens served by the decode-local prefix cache at admission.
@@ -53,6 +54,7 @@
 # HELP tokenspeed:time_per_output_token_seconds Time between nonempty emitted chunks divided by tokens in the later chunk.
 # HELP tokenspeed:time_to_first_token_seconds Wall time from request creation to this role's first output token. On a decode role this is the first local decode output; a remote prefill's bootstrap token alone does not end it, except when that token ends the request, so the wait for a decode execution permit is included.
 # TYPE tokenspeed:cache_hit_tokens_total counter
+# TYPE tokenspeed:cache_write_back_fence_seconds_total counter
 # TYPE tokenspeed:completion_tokens_total counter
 # TYPE tokenspeed:decode_prefix_cache_hit_ratio histogram
 # TYPE tokenspeed:decode_prefix_hit_tokens_total counter
@@ -107,6 +109,7 @@
 # TYPE tokenspeed:time_per_output_token_seconds histogram
 # TYPE tokenspeed:time_to_first_token_seconds histogram
 tokenspeed:cache_hit_tokens_total{app_key="",dp_rank="0",model_name="m"} 40.0
+tokenspeed:cache_write_back_fence_seconds_total{app_key="",dp_rank="0",model_name="m"} 0.25
 tokenspeed:completion_tokens_total{app_key="",dp_rank="0",model_name="m"} 5.0
 tokenspeed:decode_prefix_cache_hit_ratio_bucket{app_key="",dp_rank="0",le="+Inf",model_name="m"} 100.0
 tokenspeed:decode_prefix_cache_hit_ratio_bucket{app_key="",dp_rank="0",le="0.0",model_name="m"} 0.0

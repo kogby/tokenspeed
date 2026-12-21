@@ -169,6 +169,10 @@ resident share of its Device KV pages and the Disk bytes every second, and a
   checkpoint, which a hybrid model cannot resume from.
 - `prefix_host_hit_tokens`, `disk_write_bytes`, `disk_read_bytes` (empty
   without a Disk tier).
+- `evict_writeback_wait_s`: device seconds the engine's steps waited for
+  evicted pages to reach Host L2, past the forwards they waited on anyway
+  (`tokenspeed:cache_write_back_fence_seconds_total`; empty without Host
+  L2). `preemptions` should be 0: a retraction's copy would count too.
 - `seat_wait_s`, `demotes`, `demoted_blocks`, `warms`, `demote_order_waits`
   and `demote_order_wait_s`.
 - `min_mem_available_gb` and `peak_kv_resident_usage` from the timeline.

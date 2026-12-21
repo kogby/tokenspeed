@@ -62,6 +62,7 @@ METRICS = {
     "prefix_unresumable_kv_tokens": "Unresumable KV tokens",
     "seat_wait_s": "Seat wait (s)",
     "evict_writeback_wait_s": "Eviction write-back wait (s)",
+    "preemptions": "Preemptions (expect 0)",
     "demote_order_wait_s": "Demotion order wait (s)",
     "disk_write_gb": "Disk written (GB)",
     "disk_read_gb": "Disk read (GB)",
