@@ -85,15 +85,27 @@ class TierSizes:
     disk_io: str | None
     # The write budget, which protects the drive's endurance.
     disk_write_mbps: int | None
+    # The share of Host L2 blocks Disk operations may hold at once
+    # (``--disk-tier-config`` ``host_blocks_fraction``). A hybrid model
+    # resumes only from a State checkpoint, so one read holds every KV page
+    # under the checkpoint it reaches: unless an agent's whole context and
+    # State fit in this share, the Disk tier never reads it back.
+    disk_host_blocks_fraction: float | None
 
     def validate(self, tiers: set[str]) -> None:
         if tiers & {"host", "disk"} and self.host_gb is None:
             raise ValueError("the host and disk tiers need --host-l2-gb")
-        disk = (self.disk_dir, self.disk_gb, self.disk_io, self.disk_write_mbps)
+        disk = (
+            self.disk_dir,
+            self.disk_gb,
+            self.disk_io,
+            self.disk_write_mbps,
+            self.disk_host_blocks_fraction,
+        )
         if "disk" in tiers and any(value is None for value in disk):
             raise ValueError(
-                "the disk tier needs --disk-dir, --disk-gb, --disk-io and "
-                "--disk-write-mbps"
+                "the disk tier needs --disk-dir, --disk-gb, --disk-io, "
+                "--disk-write-mbps and --disk-host-blocks-fraction"
             )
 
 
@@ -122,6 +134,8 @@ def tier_args(tier: str, sizes: TierSizes) -> list[str]:
             str(sizes.disk_io),
             "--disk-tier-write-mbps",
             str(sizes.disk_write_mbps),
+            "--disk-tier-config",
+            json.dumps({"host_blocks_fraction": sizes.disk_host_blocks_fraction}),
         ]
     raise ValueError(f"unknown tier {tier!r}")
 

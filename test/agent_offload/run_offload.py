@@ -31,7 +31,7 @@ their contexts, with one cache tier layout and one residency mode.
         --kv-tokens 580000 --initial-context 98304 --context 131072 \
         --max-out 256 --requests-per-agent 1 --metrics-port 18090 \
         --host-l2-gb 12 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
-        --disk-write-mbps 2000
+        --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9
 
 The run replays trace requests (``workload.py``) with the tier layout of
 ``tiers.py`` and the residency mode of ``residency.py``, on a freshly
@@ -139,6 +139,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--disk-gb", type=float)
     p.add_argument("--disk-io", choices=("io_uring", "psync"))
     p.add_argument("--disk-write-mbps", type=int)
+    p.add_argument("--disk-host-blocks-fraction", type=float)
     # The workload.
     p.add_argument(
         "--initial-context",
@@ -258,6 +259,7 @@ def main() -> None:
         disk_gb=args.disk_gb,
         disk_io=args.disk_io,
         disk_write_mbps=args.disk_write_mbps,
+        disk_host_blocks_fraction=args.disk_host_blocks_fraction,
     )
     sizes.validate({tier})
     check_fits(

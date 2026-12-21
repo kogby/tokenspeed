@@ -33,6 +33,7 @@
     "disk-gb": 256,
     "disk-io": "io_uring",
     "disk-write-mbps": null,
+    "disk-host-blocks-fraction": 0.9,
     "mem-floor-gb": 8.0
   }
 }

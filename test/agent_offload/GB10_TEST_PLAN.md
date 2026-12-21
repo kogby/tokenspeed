@@ -125,6 +125,16 @@ cargo run --release -p tokenspeed-disk --example disk_bench -- <NVME>/ts-disk/b 
 
 產出：寫入和讀取的 GB/s。用這個數字估「128K context（8.6 GB）從 SSD 讀回要幾秒」，再和 E3 實測比對。
 
+**E1 結果**：PCIe Gen5 x4 的 NVMe，ext4，空間 2.8 TB。
+
+| 量法 | 結果 |
+| --- | --- |
+| dd，16 GiB，O_DIRECT | 循序寫 7.7 GB/s，循序讀 13.3 GB/s |
+| `disk_bench` 填檔（1 MiB，32 個同時進行） | 循序寫 11.7 GB/s |
+| `disk_bench` 隨機讀（1 MiB，32 個同時進行，io_uring，30 s） | 10.5 GB/s，p50 3.2 ms，p99 4.4 ms |
+
+一個 128K context（8.6 GB 加上 State）從 SSD 讀回約 0.8 s，重算要 224.5 s。寫入只量到 32 GiB，更久的持續寫入可能比較慢。`--disk-write-mbps` 用 7000，低於單一串流的循序寫入。
+
 ### E0：建置、kernel 檢查與記憶體校準（停服務後的第一步）
 
 1. 你停掉機器上常駐的推論服務（`docker stop <容器>`）。確認沒有其他 GPU 工作在跑，`free -g` 有 115 GB 以上可用。
@@ -162,13 +172,24 @@ cargo run --release -p tokenspeed-disk --example disk_bench -- <NVME>/ts-disk/b 
 4. **hybrid 的接回點**：同一個 agent 連續兩步，第二步的 cached tokens 要等於第一步的 prompt 加上回覆，代表 State checkpoint 存在 request 結束的位置。
 5. τ=0 時如果 demoted 是 0，代表 request 結束後 scheduler 還沒放掉 block，demote 就先到了。修正後這些 block 不會丟（保留原本的 epoch，照常寫回），但也不會被優先擠出，`tool` 和 `lru` 的差別會消失。要先查清楚再往下做。
 
+**E2 結果**：用小設定跑，pool 65,536 tokens、Host L2 4 GB、`--max-model-len 32768`、agent context 16K。這些 gate 驗的是排程和下放的行為，跟 pool 大小無關，塞滿 Device 和 Host 也快很多。
+
+1. 通過：client 的 demote 回傳 140。
+2. 通過：τ=0 的 request 結束後，log 出現 `deferred cache demotion`；τ=5 的 group 在 1 s 後送出下一個 request，沒有被 demote。
+3. 引擎預設值下失敗，調整後通過。Device 這段一開始就是對的：`ended=false` 時，閒置 agent 的 133 個 block 最先被擠出，而且寫回 Host；`ended=true` 時直接丟掉。但 Disk 從來沒有讀回過，不管有沒有 demote 都一樣，下一步只能整段重算。
+   - 原因：Disk 讀回時，一次最多只能佔用 Host L2 的 `host_blocks_fraction`（預設 0.25）。hybrid 模型只能從 State checkpoint 接回，讀取必須一次帶回 checkpoint 以下的所有 KV page，所以 context 超過這個比例就完全讀不回來。4 GB 的 25% 約 16,384 tokens，而 agent 的 context 是 16,400 tokens。E4 的 Host L2 是 12 GB，25% 約 45K tokens，96K 到 128K 的 context 都會讀不回來。
+   - 調成 0.9 之後：`ended=false` 時下一步 cached 16,399，Disk 讀取 1.24 GB（KV 1.07 GB 加上 State），TTFT 0.92 s（重算 13.98 s）；`ended=true` 時 cached 0、沒有讀取。只擠出 Device 時，從 Host 接回不論有沒有 demote 都是 cached 16,399、TTFT 0.82 s。
+   - harness 因此新增 `--disk-host-blocks-fraction`，disk tier 必填。12 GB 的 Host L2 要放得下 128K context 的 KV 和 State，至少要 0.73，E3、E4 用 0.9。
+4. 通過：第二步 cached 16,399，等於第一步的 prompt 加上回覆再減 1，因為回覆的最後一個 token 還沒經過 forward。
+5. 通過。τ=0 的 deferred demotion 在 log 裡只回報 `demoted=2`：計時器在引擎放掉 request 時啟動，下一輪就觸發，那時大部分 block 還沒被釋放，所以當下只改到 2 個。但其餘 block 在 owner 還處於 demote 狀態時才被碰到，一樣會被放到最前面擠出（`prefix_index.h` 的 `session_demoted`）。驗證方式：先跑 B（較舊、不 demote），再跑 A（τ=0），然後一次塞 2,048 tokens 的 filler，Host 一收到資料就停。結果 B 還在 Device（Host 命中 0），A 從 Host 讀回；不 demote 的對照組則照 LRU 先擠出 B。所以 `engine-tool` 的 τ=0 對整段 context 都有效，`demoted` 只能當下限看。
+
 ### E3：真實大小的搬移 vs 重算（`kv_move`）
 
 ```bash
 python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
   --engine-config test/agent_offload/configs/gb10_qwen38_27b.json \
   --tier disk --host-l2-gb 12 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
-  --disk-write-mbps <E1> --metrics-port 18090 --kv-tokens <E0> \
+  --disk-write-mbps <E1> --disk-host-blocks-fraction 0.9 --metrics-port 18090 --kv-tokens <E0> \
   --host-filler-tokens <E0：Device arena 加 Host L2 換算的 token 數> \
   --contexts 32768 98304 131072 --repeats 2 \
   --output-dir /work/results/kv-move
@@ -180,13 +201,13 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 - restore：從 SSD 讀回的 TTFT，以及 Disk 讀取量
 - hot：還在 Device 上時的 TTFT
 
-再用 `--host-l2-gb 4` 跑一次 131,072 的 context。4 GB 比一個 128K context（8.6 GB）小，用來看 Host L2 放不下整個 context 時，讀回會不會不完整。
+原本還要用 `--host-l2-gb 4` 跑一次 131,072 的 context，看 Host L2 放不下整個 context 時讀回會不會不完整。E2 已經回答了：hybrid 模型的讀回只能整段一次完成，放不下就完全不讀（見 E2 結果的 gate 3），所以拿掉這組。
 
 **Gate G2：** `restore_cached_tokens` ≈ context，`restore_disk_read_bytes` ≈ context × 65,536 B 再加上約 154 MB 的 State。iostat 看到的裝置讀取量要和 metrics 一致，證明讀的是 SSD，不是 page cache。
 
 ### E4：主實驗（多 agent，記憶體真的不夠）
 
-共同參數：`--initial-context 98304 --context 131072 --max-out 256 --kv-tokens <E0> --host-l2-gb 12 --disk-gb 256 --requests-per-agent 1 --seed 0 --tool-costs /work/results/tool_costs.json`，seats = min(4, N)。
+共同參數：`--initial-context 98304 --context 131072 --max-out 256 --kv-tokens <E0> --host-l2-gb 12 --disk-gb 256 --disk-host-blocks-fraction 0.9 --requests-per-agent 1 --seed 0 --tool-costs /work/results/tool_costs.json`，seats = min(4, N)。
 
 **矩陣：6 種設定 × 5 種 N × 3 次 = 90 個 run。**
 

@@ -34,6 +34,7 @@ import subprocess
 import sys
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from test.agent_offload.aggregate import load_runs, long_table, markdown_tables
 from test.agent_offload.events import EngineLoad, EventLog, Generation
@@ -538,6 +539,7 @@ def test_tier_layouts_select_their_cache_tiers():
         disk_gb=64.0,
         disk_io="io_uring",
         disk_write_mbps=2000,
+        disk_host_blocks_fraction=0.9,
     )
     assert "--disable-kvstore" in tier_args("none", sizes)
     host = tier_args("host", sizes)
@@ -546,6 +548,9 @@ def test_tier_layouts_select_their_cache_tiers():
     disk = tier_args("disk", sizes)
     assert disk[disk.index("--disk-tier-paths") + 1] == "/nvme/ts"
     assert disk[disk.index("--kvstore-write-policy") + 1] == "write_back"
+    # The read share reaches the engine as its own tuning key.
+    config = json.loads(disk[disk.index("--disk-tier-config") + 1])
+    assert config == {"host_blocks_fraction": 0.9}
     args = engine_args(
         model="m",
         base_args=["--attention-backend", "triton"],
@@ -557,8 +562,12 @@ def test_tier_layouts_select_their_cache_tiers():
     assert args[:2] == ["--model", "m"]
     assert args[args.index("--max-total-tokens") + 1] == "65536"
     with pytest.raises(ValueError):
-        TierSizes(None, None, None, None, None).validate({"disk"})
-    TierSizes(None, None, None, None, None).validate({"none"})
+        TierSizes(None, None, None, None, None, None).validate({"disk"})
+    # Left out, the read share would silently keep a hybrid model's long
+    # contexts from ever coming back from Disk.
+    with pytest.raises(ValueError, match="--disk-host-blocks-fraction"):
+        replace(sizes, disk_host_blocks_fraction=None).validate({"disk"})
+    TierSizes(None, None, None, None, None, None).validate({"none"})
 
 
 class SlowHints(Hints):
