@@ -155,7 +155,7 @@ python -m test.agent_offload.run_offload --model Qwen/Qwen3.8-27B \
     --tool-costs results/tool_costs.json --output-dir results/disk-tool-n16 \
     --run disk:tool --agents 16 --sampled-agents 16 --seats 4 \
     --kv-tokens 580000 --initial-context 98304 --context 131072 \
-    --max-out 256 --requests-per-agent 1 --metrics-port 18090 \
+    --max-out 256 --requests-per-agent 2 --metrics-port 18090 \
     --host-l2-gb 12 --disk-dir /nvme/ts-disk --disk-gb 256 --disk-io io_uring \
     --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9
 ```
@@ -201,8 +201,9 @@ then once:
    `sudo python3 -m test.agent_offload.reset_env baseline --output results/baseline.json`.
 2. Mark the Disk tier's root, which the reset empties as root:
    `touch <nvme>/agent-offload/.agent-offload-disk-root`.
-3. Copy `configs/sweep_gb10_qwen38_27b.json` and fill in its null values: the
-   host paths, and `kv-tokens` and `disk-write-mbps` from E0 and E1.
+3. Copy `configs/sweep_gb10_qwen38_27b.json` and fill in its null values, the
+   host paths. Its `kv-tokens` and `disk-write-mbps` are GB10's E0 and E1
+   results; measure them again on another machine.
 
 Then, from the repository root:
 

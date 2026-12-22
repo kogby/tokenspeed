@@ -88,7 +88,7 @@ class SweepConfig:
 
 def load_config(path: Path) -> SweepConfig:
     """Read a sweep config; every value must be set (the repository's config
-    leaves the machine's paths and the E0 and E1 results null)."""
+    leaves the machine's paths null)."""
     config = SweepConfig(**json.loads(path.read_text()))
     unset = [key for key, value in asdict(config).items() if value is None]
     unset += [key for key, value in config.run_args.items() if value is None]

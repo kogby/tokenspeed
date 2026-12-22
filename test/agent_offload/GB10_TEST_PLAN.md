@@ -189,11 +189,13 @@ cargo run --release -p tokenspeed-disk --example disk_bench -- <NVME>/ts-disk/b 
 python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
   --engine-config test/agent_offload/configs/gb10_qwen38_27b.json \
   --tier disk --host-l2-gb 12 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
-  --disk-write-mbps <E1> --disk-host-blocks-fraction 0.9 --metrics-port 18090 --kv-tokens <E0> \
-  --host-filler-tokens <E0：Device arena 加 Host L2 換算的 token 數> \
-  --contexts 32768 98304 131072 --repeats 2 \
+  --disk-write-mbps 7000 --disk-host-blocks-fraction 0.9 --metrics-port 18090 --kv-tokens 580000 \
+  --host-filler-tokens 220000 \
+  --contexts 32768 98304 131040 --repeats 2 \
   --output-dir /work/results/kv-move
 ```
+
+`--host-filler-tokens` 要大於 Host L2 換算的 token 數：12 GiB ÷ 65,536 B = 196,608。最長的 context 用 131,040 而不是 131,072，因為 restore 和 hot 會再加 16 個 token 和 1 個輸出 token，總長要放得進 `--max-model-len 131072`。
 
 每次 repeat 都要把整個 Device arena 和 Host L2 塞滿，讓這個 context 真的被擠到 SSD，然後量三件事：
 
@@ -205,9 +207,31 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 
 **Gate G2：** `restore_cached_tokens` ≈ context，`restore_disk_read_bytes` ≈ context × 65,536 B 再加上約 154 MB 的 State。iostat 看到的裝置讀取量要和 metrics 一致，證明讀的是 SSD，不是 page cache。
 
+**E3 結果**：Gate G2 通過。兩次 repeat 的 restore 和 hot 差不到 1%，表中列第二次；cold 的第一筆（32K 第一次）是 71.5 s，含引擎啟動後第一個長 prompt 的一次性開銷，所以 32K 列第二次的 29.9 s。
+
+| context | cold（重算） | restore（從 SSD 讀回） | hot（在 Device 上） | cold ÷ restore | Disk 讀取 |
+| --- | --- | --- | --- | --- | --- |
+| 32,768 | 29.9 s | 0.95 s | 0.69 s | 31× | 2,301,427,712 B |
+| 98,304 | 127.3 s | 1.56 s | 0.81 s | 81× | 6,596,395,008 B |
+| 131,040 | 195.3 s | 1.65 s | 0.87 s | 118× | 8,743,878,656 B |
+
+- 每次讀回 `restore_cached_tokens` 都等於 context。讀取量是 context × 65,536 B 再加上 153,944,064 B 的 State；131,040 讀的是 131,072 tokens 的 KV，最後一頁整頁讀回。
+- 腳本每秒記錄一次磁碟本身的讀取計數：模型載入完之後，整個實驗只有六次大量讀取，每次的量都和當次的 `restore_disk_read_bytes` 一樣。所以讀的是 SSD，不是 page cache。
+- 讀回本身（restore 減 hot）是 0.26 s、0.75 s、0.78 s，換算約 8.8 到 11 GB/s，跟 E1 的 1 MiB 隨機讀 10.5 GB/s 一致。
+- 把 context 擠到 SSD 每次要 1,090 s，灌約 138 萬 tokens 的 filler，SSD 寫入 80 到 83 GB。
+- E0 量到 128K 重算是 225 s，那是引擎啟動後第一個長 prompt，很可能也含同樣的一次性開銷（32K 第一次多了 41.6 s）；暖機後是 195 s。
+- **重算會讓其他 agent 的 decode 整段停住**：旁邊那個 request 平常每 228 ms 吐一個 token，cold 時最長停頓 29.8 s、127.2 s、195.1 s，等於整個 prefill 的時間；restore 時只停 0.59 s、0.73 s、0.82 s。引擎預設 `--prefill-decode-interval 0`、沒開 `--enable-mixed-batch`，prefill 會一輪接一輪跑完，有 prefill 的回合不排 decode（`docs/design/scheduler.md` 3.3 節）。E4 裡每次重算 96K 到 128K 都會讓所有 agent 停 2 到 3 分鐘，pilot 之前要決定是否所有組都開啟交錯（見第 11 節）。
+- 第一次 repeat 的 `neighbour_base_gap_ms` 是空的：旁邊那個 request 在量測開始前的 1 秒內還沒吐出兩個 token。其餘 repeat 都有值。
+
 ### E4：主實驗（多 agent，記憶體真的不夠）
 
-共同參數：`--initial-context 98304 --context 131072 --max-out 256 --kv-tokens <E0> --host-l2-gb 12 --disk-gb 256 --disk-host-blocks-fraction 0.9 --requests-per-agent 1 --seed 0 --tool-costs /work/results/tool_costs.json`，seats = min(4, N)。
+共同參數：`--initial-context 98304 --context 131072 --max-out 256 --kv-tokens 580000 --host-l2-gb 12 --disk-gb 256 --disk-write-mbps 7000 --disk-host-blocks-fraction 0.9 --requests-per-agent 2 --seed 0 --tool-costs /work/results/tool_costs.json`，seats = min(4, N)。
+
+**每個 agent 2 個 request**，和原本 study 的 scaling 實驗一樣，兩個 request 之間是人在看結果、回覆的空檔（上限 120 s）。tool-aware 要分辨的是「會閒很久」和「馬上回來」：在 seed 0 的 16 個 agent 裡，30 s 以上的等待有 13 次是 tool（多半是跑測試、build 的 shell），11 次是 request 之間的空檔，兩種一樣重要。只跑 1 個 request 時，16 個 agent 的等待總共只有 584 s，`tool` 只會 demote 11 次，各策略幾乎沒有差別可看。
+
+只跑 N=4、8、12 時，sweep 抽 12 個 agent（`--sampled-agents` 是 N 的最大值）。抽樣的前 12 個和抽 16 個時相同，requests 也逐一相同，所以之後補跑 N=16 的結果可以和這些合併。
+
+**第一階段（縮小版）**：先跑 `none:lru`（不 offload，被擠掉就重算）、`disk:lru`、`disk:tool` 三組 × N=4、8、12，最多 3 輪，N=12 的 `disk:lru` 先單獨跑當 pilot，也算第 1 輪的結果。用 E3 量到的速度估計，一輪約 13 小時：N=4 三組各約 0.5 h；N=8 的 disk 兩組各約 1 h、`none:lru` 約 2.4 h；N=12 的 disk 兩組各約 1.4 h、`none:lru` 約 4.3 h。`none:lru` 每次撲空都要重算約 108K tokens（約 140 s，期間其他 agent 的 decode 全停），它的時間取決於撲空比例，誤差最大。
 
 **矩陣：6 種設定 × 5 種 N × 3 次 = 90 個 run。**
 
@@ -282,10 +306,19 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 | Window B1 | E4 第 1 輪 | 約 39 小時 |
 | Window B2 | E4 第 2 輪 | 約 39 小時 |
 | Window B3 | E4 第 3 輪 | 約 39 小時 |
+| 第一階段 | E4 縮小版：3 組 × N=4、8、12，最多 3 輪 | 一輪約 13 小時 |
 
 三輪可以連著跑（約 5 天），也可以分三次借機器。`sweep.py` 會跳過已經有結果的 run，中斷後重下同一個指令就從斷點接著跑。
 
 每個 window 結束時：停掉 container、刪掉 `<NVME>/ts-disk`、由你重新啟動常駐服務（`docker start <容器>`），然後把 `/work/results`、`/work/logs` rsync 回來。
+
+第一階段之後的待辦：
+
+- E4 其餘的組（`none:resident`、`disk:engine-tool`、`disk:oracle`，以及只看 tool-aware 本身的 `none:tool`）和 N=2、16，補滿 3 輪。估計（每個 agent 2 個 request）：6 組 × N=4、8、12 一輪約 24 小時，× N=2、4、8、12、16 一輪約 47 小時。
+- 256K context 加 FP8 KV（`--kv-cache-dtype fp8_e4m3`，Qwen3.8-27B 部署設定用的就是這個組合）：KV 每個 token 32 KB，256K 的 context 和現在 128K 一樣大，Device pool、Host L2、seats 都不變，只有 prefill 變貴（初始 192K 約 369 s，重算約 390 s）。要先確認 FP8 KV 在 sm_121 的 Triton attention 上能跑、重新校準 `--kv-tokens`（約 116 萬 tokens），再在 256K 重跑 E3。第一階段的設定一輪約 25 小時，6 組 × N=4、8、12 × 3 輪約 130 小時。這組結果不能和 128K BF16 合併。
+- 重算時其他 agent 的 decode 全停（E3）：決定所有組是否加 `--enable-mixed-batch`，先用 kv_move 確認它在 hybrid 模型和 Triton attention 上能跑、停頓縮到多少。
+- `kv_move` 的 `neighbour_base_gap_ms` 在第一次 repeat 沒有值：旁邊的 request 在量測開始前 1 s 內還沒吐出兩個 token，要把開始前的等待拉長。
+- 第 10 節：引擎端策略與 eager offload。
 
 ## 9. 判讀與主動 offload（eager offload）的決策表
 
@@ -346,7 +379,8 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 | 引擎修正改到淘汰規則，可能弄壞其他情況 | C++ 測試含 sanitizers；E2 gate 3 驗證；`ended=true` 的行為不變 |
 | 128K context 跑不動或太慢 | G0 先驗證；失敗就退到初始 64K、上限 96K |
 | 新版 upstream 在 sm_121 上起不來 | 對照先前在 sm_121 上修過的問題逐項檢查 |
-| Host L2 太小導致讀回不完整 | E3 用 `--host-l2-gb 4` 驗證；必要時把 Host L2 加大、pool 縮小 |
+| Host L2 太小導致讀回不完整 | E2 已確認：hybrid 模型讀回要整段放進 Host L2 的 `host_blocks_fraction`，放不下就完全不讀；E3、E4 用 12 GB 和 0.9，128K 放得下 |
+| 重算時其他 agent 的 decode 整段停住（E3：128K 停 195 s） | 預設設定會放大 offload 的好處；pilot 前決定所有組是否加 `--enable-mixed-batch`（decode 先排，prefill 用剩下的預算），先用 kv_move 確認它在 hybrid 模型和 Triton attention 上能跑、停頓縮到多少 |
 | SSD 空間或寫入量不夠 | E1 確認有 300 GB 以上空間；`--disk-write-mbps` 用 E1 的實測值 |
 | 和 CI runner 或其他人搶機器 | window 前和團隊協調，`docker ps` 確認沒有 job 在跑 |
 | 總時數約 117 小時 | 每一輪都是一張完整的表；可以分三個 window；`sweep.py` 中斷後從斷點繼續 |

@@ -788,7 +788,8 @@ def sweep_config(tmp_path: Path, **overrides):
 
 
 def test_the_repository_sweep_config_must_be_filled_in():
-    with pytest.raises(ValueError, match="kv-tokens"):
+    # It leaves the machine's paths unset.
+    with pytest.raises(ValueError, match="model_dir"):
         load_config(Path(__file__).parent / "configs" / "sweep_gb10_qwen38_27b.json")
 
 

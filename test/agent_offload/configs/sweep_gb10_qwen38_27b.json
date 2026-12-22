@@ -20,11 +20,11 @@
   "rounds": 3,
   "run_timeout_s": 21600,
   "run_args": {
-    "kv-tokens": null,
+    "kv-tokens": 580000,
     "initial-context": 98304,
     "context": 131072,
     "max-out": 256,
-    "requests-per-agent": 1,
+    "requests-per-agent": 2,
     "seed": 0,
     "tau-s": 2.0,
     "warm-lead-s": 1.0,
@@ -32,7 +32,7 @@
     "host-l2-gb": 12,
     "disk-gb": 256,
     "disk-io": "io_uring",
-    "disk-write-mbps": null,
+    "disk-write-mbps": 7000,
     "disk-host-blocks-fraction": 0.9,
     "mem-floor-gb": 8.0
   }

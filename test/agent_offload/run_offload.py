@@ -29,7 +29,7 @@ their contexts, with one cache tier layout and one residency mode.
         --tool-costs tool_costs.json --output-dir <dir> \
         --run disk:tool --agents 16 --sampled-agents 16 --seats 4 \
         --kv-tokens 580000 --initial-context 98304 --context 131072 \
-        --max-out 256 --requests-per-agent 1 --metrics-port 18090 \
+        --max-out 256 --requests-per-agent 2 --metrics-port 18090 \
         --host-l2-gb 12 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
         --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9
 
