@@ -1,5 +1,10 @@
 # Agent KV offload
 
+This study is called tool_offload_verify: it checks whether choosing which
+idle agent's context leaves first by the tool it is waiting on beats LRU and
+dropping, once memory runs out. `GB10_TEST_PLAN.md` holds the plan and the
+results; later work is listed there as the next stage.
+
 These tools replay coding-agent sessions against one engine whose Device KV
 pool holds only some of the agents' contexts. An agent that is running a tool
 or waiting for a person keeps its context in the prefix cache, where it

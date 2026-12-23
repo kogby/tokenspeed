@@ -2,6 +2,8 @@
 
 分支：`kogby/tokenspeed` 的 `agent-offload`。所有實驗都在 GB10 上跑。
 
+這整段開發統稱 **tool_offload_verify**：引擎修正（第 3 節）、harness（第 6 節）、E0–E4，以及 E4 pilot 之後的 scheduler 修正（E4 的 pilot 結果）。它要驗證的是：記憶體真的不夠時，依 tool 等待決定誰先離開（`disk:tool`）是否比 LRU（`disk:lru`）和丟掉重算（`none:lru`）好。之後的工作是下一段，列在第 8 節最後的待辦和第 10 節。
+
 ## 1. 目標
 
 在 GB10 上用 Qwen3.8-27B 建立一個 workload，讓多個長 context 的 coding agent 的 cache 總量**超過整台機器 128 GB 的實體記憶體**。不加任何人為的容量上限，記憶體是真的不夠，只能寫進 SSD 或丟掉重算。要回答四個問題：
@@ -233,18 +235,35 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 
 只跑 N=4、8、12 時，sweep 抽 12 個 agent（`--sampled-agents` 是 N 的最大值）。抽樣的前 12 個和抽 16 個時相同，requests 也逐一相同，所以之後補跑 N=16 的結果可以和這些合併。
 
-**第一階段（縮小版）**：先跑 `none:lru`（不 offload，被擠掉就重算）、`disk:lru`、`disk:tool` 三組 × N=4、8、12，最多 3 輪，N=12 的 `disk:lru` 先單獨跑當 pilot，也算第 1 輪的結果。用 E3 量到的速度估計，一輪約 13 小時：N=4 三組各約 0.5 h；N=8 的 disk 兩組各約 1 h、`none:lru` 約 2.4 h；N=12 的 disk 兩組各約 1.4 h、`none:lru` 約 4.3 h。`none:lru` 每次撲空都要重算約 108K tokens（約 140 s，期間其他 agent 的 decode 全停），它的時間取決於撲空比例，誤差最大。
+**tool_offload_verify 跑的範圍（E4 縮小版）**：`none:lru`（不 offload，被擠掉就重算）、`disk:lru`、`disk:tool` 三組 × N=4、8、12，最多 3 輪，N=12 的 `disk:lru` 先單獨跑當 pilot，也算第 1 輪的結果。第 1 輪實測 makespan 加總約 18 小時（不含每個 run 的起機和重置），結果見下面。`none:lru` 每次撲空都要重算約 108K tokens（約 140 s，期間其他 agent 的 decode 全停），它的時間取決於撲空比例。同一個 request 順序下，cache 的命中幾乎是固定的（下面兩次 pilot 的命中完全相同），所以第 2、3 輪主要只量到時間上的雜訊。
 
 **pilot 結果（`disk:lru`、N=12）**
 
 - 第一次用 `--kv-tokens 580000`、Host L2 12 GB：第一個 98K prefill 時 `MemAvailable` 就掉到 7.87 GiB，watchdog 觸發，那時 tool 都還沒開始跑。改成 `--kv-tokens 530000`（仍大於 4 × 131,072 = 524,288，seats 不變）和 Host L2 11 GB（0.9 × 11 GB 仍放得下 128K context 和 State）之後，`MemAvailable` 起始 15.1 GiB，整個 run 最低 11.3 GiB。
 - 第二次跑完，沒有 abort，但 makespan 9,864 s，是估計的兩倍。106 個 model step 有 48 個整段重算（新算超過 5 萬 tokens），照理只有每個 agent 的第一步要重算（12 個）。Disk 只寫了 109 GB（約 16 個 context），讀了 307 GB。
-- **原因 1：Host L2 的乾淨保留量放不下一個 context。** cleaning 只在 Host L2「空的加上已經在 Disk 上的」容量低於水位時才寫 SSD。水位是 `host_blocks_fraction` × `write_host_blocks_fraction`（預設 0.5）× Host 的 block 數：0.9 × 0.5 × 141 ≈ 64 個 LCM block（每個 1,280 tokens）。一個 100K 的 context 要 79 個，128K 要 103 個再加 State 的 2 個。Device 擠出的 context 是整段進 Host L2 的，每擠進一個，就得丟掉上一個還沒寫進 SSD 的部分，那個 context 就斷了，不能再用。前 1 小時，12 個 agent 的第二步有 11 個 cached 0，期間完全沒有 Disk 讀取。
-- **原因 2：讀完的資料等不到 request。** 有 6 次 Disk 讀取完成後過期（`disk_read_expirations_total{phase="ready"}`）：request 排在別的 agent 整段重算後面（約 150 s），超過 `ready_timeout_ms` 預設的 5 s，讀回的資料就被丟掉，只好重算。
-- 修正：harness 新增 `--disk-write-host-blocks-fraction` 和 `--disk-ready-timeout-ms`，disk tier 必填。E4 用 1.0（保留量 127 個 block，放得下 128K context 和 State）和 300000 ms（蓋過一次 128K 重算的約 200 s）。代價是 cleaning 寫入時，最多會佔滿 Disk 操作能用的 Host block，讀取要等寫入完成（一個 context 約 1 s）。
+- 當時以為原因是兩個 Disk 參數。一是 Host L2 的乾淨保留量：cleaning 只在 Host L2「空的加上已經在 Disk 上的」容量低於水位時才寫 SSD，水位是 `host_blocks_fraction` × `write_host_blocks_fraction`（預設 0.5）× Host 的 block 數，約 64 個 LCM block（每個 1,280 tokens），小於一個 100K context 的 79 個。二是讀完的資料等不到 request：有 6 次 Disk 讀取完成後過期（`disk_read_expirations_total{phase="ready"}`），因為 request 排在別人的整段重算後面，超過 `ready_timeout_ms` 預設的 5 s。harness 因此新增 `--disk-write-host-blocks-fraction` 和 `--disk-ready-timeout-ms`（disk tier 必填），E4 用 1.0 和 300000 ms。
+- 改完重跑 pilot：makespan 9,111 s，讀取過期 6 → 0，但 48 個整段重算的步驟和改之前完全相同，哪幾步、cached tokens 都一樣。所以這兩個參數不是原因。兩個值仍留在 E4 的設定裡，所有 disk run 都一樣。
+- 真正的原因，是在 Mac 上用真的 C++ scheduler 重播 pilot 的 106 步找到的（GPU 用假的，重播出同樣的 48 步）。Device 擠出的 context 要整段放進 Host L2，放不下就整段丟掉；一個 context 約 79 個 block，Host L2 只有 142 個。丟掉的 block 有 3/4 發生在同一個 plan 也要從 Disk 讀回另一個 context 的時候：讀回的資料在搬上 GPU 之前佔著 Host L2，擠出的 context 放不下，整段丟掉，它的下一步就要重算。另外，擠出時連 Disk 已經有的 block 也會再抄一份到 Host（重播中寫回的 27,329 個 block 有 11,148 個是這種重複），讓 Host L2 更擠。重播中把 Host L2 加到 280 個 block，重算就只剩每個 agent 的第一步，但 GB10 的記憶體給不起。
+- 修正：Device 擠出時，Disk 有、Host 沒有的 block 不再抄到 Host（scheduler 的 commit「fix(scheduler): leave a Disk-held block on the Disk at Device eviction」）。重播中整段重算從 48 步降到 39 步。剩下的是「讀回」和「擠出」搶 Host L2，要讓擠出的 context 先寫進 Disk 再讀回，留到下一段。第 1 輪用的是修正之前的 image。
 - 只需新算幾百 tokens 的步驟，排在別人的整段重算後面時，TTFT 也會到 160–190 s。這是 E3 看到的 decode 停頓在多 agent 時的樣子，所有組都一樣。
-- 這次 pilot 和被中斷的 `disk:tool` N=4 都不算進結果。`none:lru` 不用 Host L2 和 Disk，這兩個參數對它沒有影響，所以修正之前先用舊的 image 跑了 `none:lru` 第 1 輪（N=4、8、12）。因此第 1 輪的順序沒有完全打亂：`none:lru` 在前，disk 兩組在後。
-- 第 9 節決策表第二列（有寫入 SSD，但重算量接近 `none:lru`）就是這個情況，但原因是參數，不是被動 offload 本身的極限。修正後的 pilot 如果還是這樣，才考慮主動 offload。
+- 第一次跑完的 pilot（改參數之前）和被中斷的 `disk:tool` N=4 不算進結果；改參數之後重跑的 pilot 算第 1 輪的 `disk:lru` N=12。`none:lru` 不用 Host L2 和 Disk，這兩個參數對它沒有影響，所以改參數之前先用舊的 image 跑了 `none:lru` 第 1 輪（N=4、8、12）。因此第 1 輪的順序沒有完全打亂：`none:lru` 在前，disk 兩組在後。
+- 第 9 節決策表第二列（有寫入 SSD，但重算量接近 `none:lru`）不成立：disk 兩組的重算量（`prefill_tokens`）是 `none:lru` 的 35–50%（第 1 輪結果）。剩下的重算來自上面 Host L2 的爭搶，不是 cleaning 跟不上。
+
+**第 1 輪結果**（修正之前的 image，每格 1 次）
+
+| N | 設定 | makespan | req/min | 輸出 tok/s | TTFT p50 | 整段重算的步驟 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | `none:lru` | 0.50 h | 0.266 | 4.38 | 5 s | 4 / 37 |
+| 4 | `disk:lru` | 0.51 h | 0.264 | 4.34 | 5 s | 4 / 37 |
+| 4 | `disk:tool` | 0.50 h | 0.265 | 4.37 | 5 s | 4 / 37 |
+| 8 | `none:lru` | 3.71 h | 0.072 | 1.34 | 161 s | 74 / 83 |
+| 8 | `disk:lru` | 1.79 h | 0.149 | 2.77 | 12 s | 29 / 83 |
+| 8 | `disk:tool` | 1.65 h | 0.161 | 3.00 | 16 s | 25 / 83 |
+| 12 | `none:lru` | 4.74 h | 0.084 | 1.33 | 152 s | 96 / 106 |
+| 12 | `disk:lru` | 2.53 h | 0.158 | 2.50 | 128 s | 48 / 106 |
+| 12 | `disk:tool` | 2.20 h | 0.182 | 2.88 | 12 s | 36 / 106 |
+
+「整段重算」是 cached tokens 不到 prompt 的一半；每個 agent 的第一步一定是。N=4 時 4 個 agent 坐滿 4 個 seat，沒有 Disk 讀寫，三組一樣。N=8、12 時兩個 disk 組的 throughput 都是 `none:lru` 的兩倍左右；`disk:tool` 又比 `disk:lru` 好，N=8 的 makespan 少 8%，N=12 少 13%（req/min 多 15%）。
 
 **矩陣：6 種設定 × 5 種 N × 3 次 = 90 個 run。**
 
@@ -319,20 +338,23 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 | Window B1 | E4 第 1 輪 | 約 39 小時 |
 | Window B2 | E4 第 2 輪 | 約 39 小時 |
 | Window B3 | E4 第 3 輪 | 約 39 小時 |
-| 第一階段 | E4 縮小版：3 組 × N=4、8、12，最多 3 輪 | 一輪約 13 小時 |
+| tool_offload_verify | E4 縮小版：3 組 × N=4、8、12，最多 3 輪 | 一輪約 18 小時（第 1 輪實測） |
 
 三輪可以連著跑（約 5 天），也可以分三次借機器。`sweep.py` 會跳過已經有結果的 run，中斷後重下同一個指令就從斷點接著跑。
 
 每個 window 結束時：停掉 container、刪掉 `<NVME>/ts-disk`、由你重新啟動常駐服務（`docker start <容器>`），然後把 `/work/results`、`/work/logs` rsync 回來。
 
-第一階段之後的待辦：
+下一段（tool_offload_verify 之後）的待辦：
+
+- 「讀回」和「擠出」搶 Host L2（E4 的 pilot 結果）：讓擠出的 context 先寫進 Disk，再把 Disk 讀回的資料放進 Host L2。
+- GB10 的 Host 和 GPU 共用同一塊記憶體，Host L2 只是從同一塊記憶體再切出來的一區，擠出時等於在同一塊記憶體裡多抄一份。研究讓 Disk 直接讀寫 Device pool、Host L2 只當小的中轉區或拿掉；要先確認 io_uring 能不能直接讀寫 CUDA 配置的記憶體。這要改 Disk tier 的設計（`docs/rfcs/0006-disk-tier.md`：Disk 只和 Host 讀寫）。
 
 - E4 其餘的組（`none:resident`、`disk:engine-tool`、`disk:oracle`，以及只看 tool-aware 本身的 `none:tool`）和 N=2、16，補滿 3 輪。估計（每個 agent 2 個 request）：6 組 × N=4、8、12 一輪約 24 小時，× N=2、4、8、12、16 一輪約 47 小時。
-- 256K context 加 FP8 KV（`--kv-cache-dtype fp8_e4m3`，Qwen3.8-27B 部署設定用的就是這個組合）：KV 每個 token 32 KB，256K 的 context 和現在 128K 一樣大，Device pool、Host L2、seats 都不變，只有 prefill 變貴（初始 192K 約 369 s，重算約 390 s）。要先確認 FP8 KV 在 sm_121 的 Triton attention 上能跑、重新校準 `--kv-tokens`（約 116 萬 tokens），再在 256K 重跑 E3。第一階段的設定一輪約 25 小時，6 組 × N=4、8、12 × 3 輪約 130 小時。這組結果不能和 128K BF16 合併。
+- 256K context 加 FP8 KV（`--kv-cache-dtype fp8_e4m3`，Qwen3.8-27B 部署設定用的就是這個組合）：KV 每個 token 32 KB，256K 的 context 和現在 128K 一樣大，Device pool、Host L2、seats 都不變，只有 prefill 變貴（初始 192K 約 369 s，重算約 390 s）。要先確認 FP8 KV 在 sm_121 的 Triton attention 上能跑、重新校準 `--kv-tokens`（約 116 萬 tokens），再在 256K 重跑 E3。tool_offload_verify 的設定一輪約 25 小時，6 組 × N=4、8、12 × 3 輪約 130 小時。這組結果不能和 128K BF16 合併。
 - 重算時其他 agent 的 decode 全停（E3）：決定所有組是否加 `--enable-mixed-batch`，先用 kv_move 確認它在 hybrid 模型和 Triton attention 上能跑、停頓縮到多少。
 - `kv_move` 的 `neighbour_base_gap_ms` 在第一次 repeat 沒有值：旁邊的 request 在量測開始前 1 s 內還沒吐出兩個 token，要把開始前的等待拉長。
 - 第 10 節：引擎端策略與 eager offload。
-- 拿掉 client 端的 seat：同時跑幾個 request 由引擎排程決定，不由 harness 決定。`--seats`、`resident` 模式的 seat、`seat_wait` 指標、sweep 的 `max_seats`，以及「`--kv-tokens` 要放得下 seats 個 context」的檢查都要拿掉或改寫。要先解決一件事：引擎的 `--max-num-seqs` 調高後，放不下的 request 會在 prefill 途中觸發 retraction，而 snapshot pool 沒開時引擎只能 abort 一個 request（`docs/design/scheduler.md` 第 2 節）。TokenSpeed 的預設是 snapshot pool 開著：`--max-num-seqs` 給大（Qwen3.8-27B 的 recipe 用 128），放不下時引擎把 request 暫停、把 KV 存到 Host，之後原樣接著跑，不用重算。harness 用 `--retraction-snapshot-ratio 0` 關掉了它，因為 GB10 的 Host 和 GPU 共用記憶體，而且有 Host L2 時，被暫停 request 的 KV 會一直佔著 Host L2（一個 128K context 約 8 GB，Host L2 只有 11 GB），直到它恢復。拿掉 seat 時要照預設開回 snapshot pool，重新分配 GB10 的記憶體；或者用 `--max-num-seqs` 讓多出來的 request 在引擎裡排隊（Muse Spark 的 agentic recipe 為了 TPOT 這樣設）。拿掉 seat 之後的結果不能和第一階段合併。
+- 拿掉 client 端的 seat：同時跑幾個 request 由引擎排程決定，不由 harness 決定。`--seats`、`resident` 模式的 seat、`seat_wait` 指標、sweep 的 `max_seats`，以及「`--kv-tokens` 要放得下 seats 個 context」的檢查都要拿掉或改寫。要先解決一件事：引擎的 `--max-num-seqs` 調高後，放不下的 request 會在 prefill 途中觸發 retraction，而 snapshot pool 沒開時引擎只能 abort 一個 request（`docs/design/scheduler.md` 第 2 節）。TokenSpeed 的預設是 snapshot pool 開著：`--max-num-seqs` 給大（Qwen3.8-27B 的 recipe 用 128），放不下時引擎把 request 暫停、把 KV 存到 Host，之後原樣接著跑，不用重算。harness 用 `--retraction-snapshot-ratio 0` 關掉了它，因為 GB10 的 Host 和 GPU 共用記憶體，而且有 Host L2 時，被暫停 request 的 KV 會一直佔著 Host L2（一個 128K context 約 8 GB，Host L2 只有 11 GB），直到它恢復。拿掉 seat 時要照預設開回 snapshot pool，重新分配 GB10 的記憶體；或者用 `--max-num-seqs` 讓多出來的 request 在引擎裡排隊（Muse Spark 的 agentic recipe 為了 TPOT 這樣設）。拿掉 seat 之後的結果不能和 tool_offload_verify 的結果合併。
 
 ## 9. 判讀與主動 offload（eager offload）的決策表
 
@@ -350,11 +372,11 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 
 要做主動 offload 的話，照第 10 節和引擎端策略一起做。
 
-## 10. 下一階段：引擎端策略與 eager offload
+## 10. 下一段：引擎端策略與 eager offload
 
-現在的分工：harness 依 tool 類別決定幾秒後 demote（`residency.py` 的 `tool_delay`）；計時在 harness（`tool`）或引擎的 Rust 控制層（`engine-tool`）；C++ scheduler 只執行 demote。下一階段改成 **client 只回報事實，引擎決策**。
+現在的分工：harness 依 tool 類別決定幾秒後 demote（`residency.py` 的 `tool_delay`）；計時在 harness（`tool`）或引擎的 Rust 控制層（`engine-tool`）；C++ scheduler 只執行 demote。下一段改成 **client 只回報事實，引擎決策**。
 
-只把 `tool_delay` 搬進引擎，決策不會變，數字也一樣。下一階段要做的是引擎才做得到的事：
+只把 `tool_delay` 搬進引擎，決策不會變，數字也一樣。下一段要做的是引擎才做得到的事：
 
 | 引擎端策略 | 需要的資訊（只有引擎有） |
 | --- | --- |
@@ -374,7 +396,7 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 
 **什麼時候做**：看第 9 節的結果。
 
-| GB10 結果 | 下一階段 |
+| GB10 結果 | 下一段 |
 | --- | --- |
 | `disk:oracle` 明顯好於 `disk:tool` | 做：預測等待時間、排淘汰順序、預先載回 |
 | `evict_writeback_wait_s` 佔 TTFT 很多 | 做：eager offload 由引擎依記憶體壓力決定 |
@@ -394,7 +416,8 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3.8-27B \
 | 128K context 跑不動或太慢 | G0 先驗證；失敗就退到初始 64K、上限 96K |
 | 新版 upstream 在 sm_121 上起不來 | 對照先前在 sm_121 上修過的問題逐項檢查 |
 | Host L2 太小導致讀回不完整 | E2 已確認：hybrid 模型讀回要整段放進 Host L2 的 `host_blocks_fraction`，放不下就完全不讀；E3 用 12 GB、E4 用 11 GB，都配 0.9，128K 放得下 |
-| Host L2 的乾淨保留量小於一個 context，擠出的 context 還沒寫進 SSD 就被丟掉 | pilot 撞到了（見 pilot 結果）：`write_host_blocks_fraction` 設 1.0，保留量 127 個 block，放得下 128K context；修正後的 pilot 要確認第二步之後的 cached tokens |
+| Host L2 的乾淨保留量小於一個 context，擠出的 context 還沒寫進 SSD 就被丟掉 | pilot 時以為是這個原因；`write_host_blocks_fraction` 改成 1.0 之後，整段重算的步驟完全沒變（見 pilot 結果）。真正的原因是下一列 |
+| Device 擠出的 context 和 Disk 讀回的 context 搶 Host L2，放不下就整段丟掉 | scheduler 修正：Disk 已經有的 block 不再抄到 Host（重播中 48 → 39 步）；剩下的要讓擠出的 context 先寫進 Disk，留到下一段 |
 | 重算時其他 agent 的 decode 整段停住（E3：128K 停 195 s） | 預設設定會放大 offload 的好處；pilot 前決定所有組是否加 `--enable-mixed-batch`（decode 先排，prefill 用剩下的預算），先用 kv_move 確認它在 hybrid 模型和 Triton attention 上能跑、停頓縮到多少 |
 | SSD 空間或寫入量不夠 | E1 確認有 300 GB 以上空間；`--disk-write-mbps` 用 E1 的實測值 |
 | 和 CI runner 或其他人搶機器 | window 前和團隊協調，`docker ps` 確認沒有 job 在跑 |
