@@ -28,10 +28,11 @@ their contexts, with one cache tier layout and one residency mode.
         --trace-db <syfi_coding_trace.duckdb> --toolbox-dir <dir> \
         --tool-costs tool_costs.json --output-dir <dir> \
         --run disk:tool --agents 16 --sampled-agents 16 --seats 4 \
-        --kv-tokens 580000 --initial-context 98304 --context 131072 \
+        --kv-tokens 530000 --initial-context 98304 --context 131072 \
         --max-out 256 --requests-per-agent 2 --metrics-port 18090 \
-        --host-l2-gb 12 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
-        --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9
+        --host-l2-gb 11 --disk-dir /ts-disk --disk-gb 256 --disk-io io_uring \
+        --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9 \
+        --disk-write-host-blocks-fraction 1.0 --disk-ready-timeout-ms 300000
 
 The run replays trace requests (``workload.py``) with the tier layout of
 ``tiers.py`` and the residency mode of ``residency.py``, on a freshly
@@ -140,6 +141,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--disk-io", choices=("io_uring", "psync"))
     p.add_argument("--disk-write-mbps", type=int)
     p.add_argument("--disk-host-blocks-fraction", type=float)
+    p.add_argument("--disk-write-host-blocks-fraction", type=float)
+    p.add_argument("--disk-ready-timeout-ms", type=int)
     # The workload.
     p.add_argument(
         "--initial-context",
@@ -260,6 +263,8 @@ def main() -> None:
         disk_io=args.disk_io,
         disk_write_mbps=args.disk_write_mbps,
         disk_host_blocks_fraction=args.disk_host_blocks_fraction,
+        disk_write_host_blocks_fraction=args.disk_write_host_blocks_fraction,
+        disk_ready_timeout_ms=args.disk_ready_timeout_ms,
     )
     sizes.validate({tier})
     check_fits(

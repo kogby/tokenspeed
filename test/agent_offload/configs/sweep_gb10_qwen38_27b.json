@@ -18,9 +18,9 @@
   "agents": [2, 4, 8, 12, 16],
   "max_seats": 4,
   "rounds": 3,
-  "run_timeout_s": 21600,
+  "run_timeout_s": 28800,
   "run_args": {
-    "kv-tokens": 580000,
+    "kv-tokens": 530000,
     "initial-context": 98304,
     "context": 131072,
     "max-out": 256,
@@ -29,11 +29,13 @@
     "tau-s": 2.0,
     "warm-lead-s": 1.0,
     "metrics-port": 18090,
-    "host-l2-gb": 12,
+    "host-l2-gb": 11,
     "disk-gb": 256,
     "disk-io": "io_uring",
     "disk-write-mbps": 7000,
     "disk-host-blocks-fraction": 0.9,
+    "disk-write-host-blocks-fraction": 1.0,
+    "disk-ready-timeout-ms": 300000,
     "mem-floor-gb": 8.0
   }
 }

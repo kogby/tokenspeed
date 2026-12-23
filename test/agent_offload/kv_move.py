@@ -27,6 +27,7 @@ again, and how much either stalls another agent's decode.
         --engine-config test/agent_offload/configs/gb10_qwen3_8b.json \
         --tier disk --host-l2-gb 8 --disk-dir <nvme dir> --disk-gb 64 \
         --disk-io io_uring --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9 \
+        --disk-write-host-blocks-fraction 1.0 --disk-ready-timeout-ms 300000 \
         --metrics-port 18090 \
         --kv-tokens 40960 --host-filler-tokens 60000 \
         --contexts 1024 4096 16384 32768 --repeats 3 --output-dir <dir>
@@ -96,6 +97,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--disk-io", choices=("io_uring", "psync"))
     p.add_argument("--disk-write-mbps", type=int)
     p.add_argument("--disk-host-blocks-fraction", type=float)
+    p.add_argument("--disk-write-host-blocks-fraction", type=float)
+    p.add_argument("--disk-ready-timeout-ms", type=int)
     p.add_argument("--settle-s", type=float, default=5.0)
     p.add_argument(
         "--neighbour-max-tokens",
@@ -246,6 +249,8 @@ def main() -> None:
         disk_io=args.disk_io,
         disk_write_mbps=args.disk_write_mbps,
         disk_host_blocks_fraction=args.disk_host_blocks_fraction,
+        disk_write_host_blocks_fraction=args.disk_write_host_blocks_fraction,
+        disk_ready_timeout_ms=args.disk_ready_timeout_ms,
     )
     sizes.validate({args.tier})
     if args.tier == "disk" and args.host_filler_tokens is None:

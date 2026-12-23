@@ -91,6 +91,18 @@ class TierSizes:
     # under the checkpoint it reaches: unless an agent's whole context and
     # State fit in this share, the Disk tier never reads it back.
     disk_host_blocks_fraction: float | None
+    # Of that share, the part cleaning writes may hold
+    # (``write_host_blocks_fraction``). It also sets how much of Host L2
+    # cleaning keeps free or already on Disk. Host L2 takes an evicted
+    # context whole, so unless that reserve holds an agent's whole context
+    # and State, each eviction drops part of the previous context before
+    # cleaning wrote it, and the Disk tier loses that context.
+    disk_write_host_blocks_fraction: float | None
+    # How long a finished Disk read waits for its request
+    # (``ready_timeout_ms``). The request may queue behind another agent's
+    # whole prefill; if the read expires first, the context is computed
+    # again.
+    disk_ready_timeout_ms: int | None
 
     def validate(self, tiers: set[str]) -> None:
         if tiers & {"host", "disk"} and self.host_gb is None:
@@ -101,12 +113,23 @@ class TierSizes:
             self.disk_io,
             self.disk_write_mbps,
             self.disk_host_blocks_fraction,
+            self.disk_write_host_blocks_fraction,
+            self.disk_ready_timeout_ms,
         )
         if "disk" in tiers and any(value is None for value in disk):
             raise ValueError(
                 "the disk tier needs --disk-dir, --disk-gb, --disk-io, "
-                "--disk-write-mbps and --disk-host-blocks-fraction"
+                "--disk-write-mbps, --disk-host-blocks-fraction, "
+                "--disk-write-host-blocks-fraction and --disk-ready-timeout-ms"
             )
+
+    def disk_tier_config(self) -> dict:
+        """The Disk tier's tuning keys (``--disk-tier-config``)."""
+        return {
+            "host_blocks_fraction": self.disk_host_blocks_fraction,
+            "write_host_blocks_fraction": self.disk_write_host_blocks_fraction,
+            "ready_timeout_ms": self.disk_ready_timeout_ms,
+        }
 
 
 def tier_args(tier: str, sizes: TierSizes) -> list[str]:
@@ -135,7 +158,7 @@ def tier_args(tier: str, sizes: TierSizes) -> list[str]:
             "--disk-tier-write-mbps",
             str(sizes.disk_write_mbps),
             "--disk-tier-config",
-            json.dumps({"host_blocks_fraction": sizes.disk_host_blocks_fraction}),
+            json.dumps(sizes.disk_tier_config()),
         ]
     raise ValueError(f"unknown tier {tier!r}")
 

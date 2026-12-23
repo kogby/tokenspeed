@@ -123,14 +123,27 @@ should stay small (`--host-l2-gb`).
    memory they held about 5 GiB and did not speed up a 128K-token prefill.
    `--max-model-len` must cover `--context`.
 3. For the `disk` tier, choose a directory on a local NVMe file system that
-   supports O_DIRECT (ext4 or XFS), and a write budget for the drive. Choose
-   `--disk-host-blocks-fraction`, the share of Host L2 a Disk read may hold
-   (the engine's `host_blocks_fraction`, 0.25 by default), so that one
-   context fits in it. A hybrid model such as Qwen3.8-27B resumes only from a
-   State checkpoint, so a read must bring back every KV page under it at
-   once: with 12 GB of Host L2, a 128K-token context (8.6 GB of KV and its
-   State) needs at least 0.73, and with the default the Disk tier never reads
-   it back.
+   supports O_DIRECT (ext4 or XFS), and a write budget for the drive. A
+   hybrid model such as Qwen3.8-27B resumes only from a State checkpoint, so
+   its Disk tier moves an agent's whole context, every KV page under the
+   checkpoint and the State, at once. Three engine defaults are too small for
+   that; each flag is a `--disk-tier-config` key:
+   - `--disk-host-blocks-fraction` (`host_blocks_fraction`, 0.25 by
+     default): the share of Host L2 a Disk read may hold. With 11 GB of Host
+     L2, a 128K-token context (8.6 GB of KV and its State) needs at least
+     0.75; with the default the Disk tier never reads it back.
+   - `--disk-write-host-blocks-fraction` (`write_host_blocks_fraction`, 0.5):
+     of that share, the part cleaning writes may hold. It also sets the clean
+     reserve, the part of Host L2 that cleaning keeps free or already on
+     Disk. An evicted context lands in Host L2 whole, so the reserve must
+     hold one too. With a read share of 0.9 and the default 0.5, it held 64
+     of the 142 Host blocks of 11 GB, less than one 100K-token context (79):
+     each eviction dropped part of the previous context before cleaning
+     wrote it, and most contexts never reached the Disk. 1.0 keeps 127.
+   - `--disk-ready-timeout-ms` (`ready_timeout_ms`, 5000): how long a
+     finished read waits for its request. The request may queue behind
+     another agent's whole prefill, about 200 s for 128K tokens on GB10;
+     when the read expires first, the context is computed again.
 4. Fit the tools' costs once, on an otherwise idle machine; every run replays
    the same work units from this file:
 
@@ -154,10 +167,11 @@ python -m test.agent_offload.run_offload --model Qwen/Qwen3.8-27B \
     --trace-db data/syfi_coding_trace.duckdb --toolbox-dir /tmp/agent-tools \
     --tool-costs results/tool_costs.json --output-dir results/disk-tool-n16 \
     --run disk:tool --agents 16 --sampled-agents 16 --seats 4 \
-    --kv-tokens 580000 --initial-context 98304 --context 131072 \
+    --kv-tokens 530000 --initial-context 98304 --context 131072 \
     --max-out 256 --requests-per-agent 2 --metrics-port 18090 \
-    --host-l2-gb 12 --disk-dir /nvme/ts-disk --disk-gb 256 --disk-io io_uring \
-    --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9
+    --host-l2-gb 11 --disk-dir /nvme/ts-disk --disk-gb 256 --disk-io io_uring \
+    --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9 \
+    --disk-write-host-blocks-fraction 1.0 --disk-ready-timeout-ms 300000
 ```
 
 `--kv-tokens` must hold `--seats` full contexts: the retraction snapshot pool
@@ -202,8 +216,8 @@ then once:
 2. Mark the Disk tier's root, which the reset empties as root:
    `touch <nvme>/agent-offload/.agent-offload-disk-root`.
 3. Copy `configs/sweep_gb10_qwen38_27b.json` and fill in its null values, the
-   host paths. Its `kv-tokens` and `disk-write-mbps` are GB10's E0 and E1
-   results; measure them again on another machine.
+   host paths. Its `kv-tokens`, `host-l2-gb` and `disk-write-mbps` come from
+   GB10's E0, E1 and pilot runs; measure them again on another machine.
 
 Then, from the repository root:
 
@@ -224,6 +238,7 @@ python -m test.agent_offload.kv_move --model Qwen/Qwen3-8B \
     --engine-config test/agent_offload/configs/gb10_qwen3_8b.json \
     --tier disk --host-l2-gb 8 --disk-dir /nvme/ts-disk --disk-gb 64 \
     --disk-io io_uring --disk-write-mbps 2000 --disk-host-blocks-fraction 0.9 \
+    --disk-write-host-blocks-fraction 1.0 --disk-ready-timeout-ms 300000 \
     --metrics-port 18090 --kv-tokens 40960 --host-filler-tokens 60000 \
     --contexts 1024 4096 16384 32768 --repeats 3 --output-dir results/kv-move
 ```

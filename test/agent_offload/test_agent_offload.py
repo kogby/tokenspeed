@@ -540,6 +540,8 @@ def test_tier_layouts_select_their_cache_tiers():
         disk_io="io_uring",
         disk_write_mbps=2000,
         disk_host_blocks_fraction=0.9,
+        disk_write_host_blocks_fraction=1.0,
+        disk_ready_timeout_ms=300000,
     )
     assert "--disable-kvstore" in tier_args("none", sizes)
     host = tier_args("host", sizes)
@@ -548,9 +550,13 @@ def test_tier_layouts_select_their_cache_tiers():
     disk = tier_args("disk", sizes)
     assert disk[disk.index("--disk-tier-paths") + 1] == "/nvme/ts"
     assert disk[disk.index("--kvstore-write-policy") + 1] == "write_back"
-    # The read share reaches the engine as its own tuning key.
+    # The Host shares and the read hold reach the engine as its tuning keys.
     config = json.loads(disk[disk.index("--disk-tier-config") + 1])
-    assert config == {"host_blocks_fraction": 0.9}
+    assert config == {
+        "host_blocks_fraction": 0.9,
+        "write_host_blocks_fraction": 1.0,
+        "ready_timeout_ms": 300000,
+    }
     args = engine_args(
         model="m",
         base_args=["--attention-backend", "triton"],
@@ -561,13 +567,22 @@ def test_tier_layouts_select_their_cache_tiers():
     )
     assert args[:2] == ["--model", "m"]
     assert args[args.index("--max-total-tokens") + 1] == "65536"
+    unset = TierSizes(None, None, None, None, None, None, None, None)
     with pytest.raises(ValueError):
-        TierSizes(None, None, None, None, None, None).validate({"disk"})
-    # Left out, the read share would silently keep a hybrid model's long
-    # contexts from ever coming back from Disk.
-    with pytest.raises(ValueError, match="--disk-host-blocks-fraction"):
-        replace(sizes, disk_host_blocks_fraction=None).validate({"disk"})
-    TierSizes(None, None, None, None, None, None).validate({"none"})
+        unset.validate({"disk"})
+    # Left out, each falls back to an engine default that silently keeps a
+    # hybrid model's long contexts from coming back from Disk: the read
+    # share caps a read below a whole context, the clean reserve drops
+    # evicted contexts before they reach Disk, and the read hold expires
+    # while the request queues behind another agent's prefill.
+    for field, flag in (
+        ("disk_host_blocks_fraction", "--disk-host-blocks-fraction"),
+        ("disk_write_host_blocks_fraction", "--disk-write-host-blocks-fraction"),
+        ("disk_ready_timeout_ms", "--disk-ready-timeout-ms"),
+    ):
+        with pytest.raises(ValueError, match=flag):
+            replace(sizes, **{field: None}).validate({"disk"})
+    unset.validate({"none"})
 
 
 class SlowHints(Hints):
