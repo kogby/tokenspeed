@@ -849,14 +849,20 @@ protected:
         AckWriteBacks(pressure);
     }
 
+    // seed's two pages' keys, the first page's first.
+    std::vector<CacheKey> SeedKeys() {
+        CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+        const std::vector<std::int32_t> tokens = MakeTokens(8);
+        std::vector<std::span<const std::int32_t>> pages{std::span{tokens}.first(4), std::span{tokens}.last(4)};
+        return coordinator.Store().KeysForGroup(ComputePrefixHashes(pages, ""), 0);
+    }
+
     // The Host drops seed's page, as a placement under pressure would drop a
     // clean entry.
     void DropSeedFromHost() {
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
-        const std::vector<std::int32_t> tokens = MakeTokens(8);
-        std::vector<std::span<const std::int32_t>> pages{std::span{tokens}.first(4), std::span{tokens}.last(4)};
         std::int32_t dropped = 0;
-        for (const CacheKey& key : coordinator.Store().KeysForGroup(ComputePrefixHashes(pages, ""), 0)) {
+        for (const CacheKey& key : SeedKeys()) {
             const auto location = coordinator.Store().LocationOf(*coordinator.Store().HostPool(), 0, key);
             if (location) {
                 ASSERT_TRUE(coordinator.Disk().ContainsDiskCachedBlock(key)) << "only a clean entry is dropped";
@@ -932,6 +938,74 @@ TEST_F(DiskTierSchedulerTest, APrefetchPastItsDeadlineAdmitsFromTheLocalHit) {
     EXPECT_TRUE(scheduler_->StoragePending()) << "the read keeps its blocks until it retires";
     AckDisk(reads[0], /*success=*/true);
     EXPECT_FALSE(scheduler_->StoragePending());
+}
+
+TEST_F(DiskTierSchedulerTest, AnEvictionLeavesAPageTheDiskHoldsOnTheDiskInsteadOfCopyingItToHost) {
+    Tick(1);
+    SeedOnHost();
+    const std::vector<DiskOperation> writes = DiskOps(PlanOnce());
+    ASSERT_EQ(writes.size(), 1u);
+    AckDisk(writes[0], /*success=*/true);
+
+    // A Host hit brings seed's second page back to the Device; then the Host
+    // drops its clean copy, leaving the page on the Device and the Disk.
+    Submit(RequestSpec{.request_id = "hit", .tokens = MakeTokens(9), .max_new_tokens = 1});
+    const ExecutionPlan hit = PlanOnce();
+    ASSERT_NE(FindForwardBatch(hit), nullptr);
+    for (const CacheOperation& op : ExtractCacheOpsOfKind<LoadBackBatch>(hit)) {
+        for (const std::uint32_t id : std::get<LoadBackBatch>(op).op_ids) {
+            SendLoadBackDone(id);
+        }
+    }
+    SendForwardDone("hit", {900});
+    SendFinish("hit");
+    AckWriteBacks(hit);
+    DropSeedFromHost();
+
+    CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(*scheduler_);
+    const CacheKey second_page = SeedKeys()[1];
+    ASSERT_TRUE(coordinator.Store().LocationOf(coordinator.Store().DevicePool(), 0, second_page).has_value());
+    const std::uint64_t recopied_before = scheduler_->GetHostCacheStats().eviction_stores.recopied;
+
+    // Two more 23-token prompts: the first evicts what is left of pressure's
+    // pages, the second, finding seed's pages the oldest, evicts them too --
+    // the second page, which the Disk holds, first.
+    for (const auto& [id, admission_id, start] :
+         {std::tuple{"pressure2", std::uint64_t{33}, 201}, std::tuple{"pressure3", std::uint64_t{44}, 301}}) {
+        Submit(RequestSpec{
+            .request_id = id, .admission_id = admission_id, .tokens = MakeTokens(23, start), .max_new_tokens = 1});
+        const ExecutionPlan pressure = PlanOnce();
+        ASSERT_NE(FindForwardBatch(pressure), nullptr) << id;
+        SendForwardDone(id, {900});
+        SendFinish(id);
+        AckWriteBacks(pressure);
+        for (const DiskOperation& op : DiskOps(pressure)) {
+            ASSERT_EQ(op.kind, DiskOpKind::kWrite) << "only cleaning is queued";
+            AckDisk(op, /*success=*/true);
+        }
+    }
+    ASSERT_FALSE(coordinator.Store().LocationOf(coordinator.Store().DevicePool(), 0, second_page).has_value());
+    const HostCacheStats stats = scheduler_->GetHostCacheStats();
+    EXPECT_EQ(stats.disk_entries_not_written_back, 1u);
+    EXPECT_EQ(stats.eviction_stores.recopied, recopied_before) << "no copy of a page the Disk holds";
+    EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(second_page));
+    EXPECT_TRUE(coordinator.Disk().ContainsDiskCachedBlock(second_page));
+
+    // The page still resumes the prompt, read back from the Disk.
+    for (const DiskOperation& op : DiskOps(PlanOnce())) {
+        ASSERT_EQ(op.kind, DiskOpKind::kWrite) << "only cleaning is queued before the next prompt";
+        AckDisk(op, /*success=*/true);
+    }
+    Submit(RequestSpec{.request_id = "again", .tokens = MakeTokens(9), .max_new_tokens = 1});
+    const std::vector<DiskOperation> reads = DiskOps(PlanOnce());
+    ASSERT_EQ(reads.size(), 1u);
+    EXPECT_EQ(reads[0].kind, DiskOpKind::kRead);
+    AckDisk(reads[0], /*success=*/true);
+    const ExecutionPlan admitted = PlanOnce();
+    const ForwardBatch* batch = FindForwardBatch(admitted);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"again"});
+    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{8});
 }
 
 TEST_F(DiskTierSchedulerTest, DiskPrefetchAcquiresNoSlotUntilItsHostLoadHasAnAdmission) {

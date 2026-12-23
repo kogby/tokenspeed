@@ -889,6 +889,7 @@ HostCacheStats Scheduler::GetHostCacheStats() const {
         .host_evictions = coordinator_.Evictor().HostEvictions(),
         .store_candidates_dropped_by_flush = coordinator_.Host().StoreCandidatesDroppedByFlush(),
         .dead_entries_not_written_back = coordinator_.DeadEntriesNotWrittenBack(),
+        .disk_entries_not_written_back = coordinator_.DiskEntriesNotWrittenBack(),
         .demoted_entries_not_written_back = coordinator_.DemotedEntriesNotWrittenBack(),
         .device_evictions = coordinator_.DeviceEvictions(),
         .gds_evictions = policy_stats,

@@ -534,6 +534,10 @@ public:
     // them on the Host (a tail whose hint is gone, a boundary with no
     // checkpoint boundary at or under it).
     std::uint64_t DeadEntriesNotWrittenBack() const { return evictor_.DeadEntriesNotWrittenBack(); }
+    // The Device entries an admission, a restore or a compaction evicted
+    // under the write-back policy without recording them because the Disk
+    // holds them and the Host does not: a probe resumes from them on the Disk.
+    std::uint64_t DiskEntriesNotWrittenBack() const { return evictor_.DiskEntriesNotWrittenBack(); }
     // The demoted Device entries (SetCheckpointDemotion) an admission, a
     // restore or a compaction evicted under the write-back policy -- as a victim, a request's
     // own released slot or in a stranded suffix -- and dropped instead of

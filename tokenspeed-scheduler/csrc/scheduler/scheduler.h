@@ -99,6 +99,9 @@ struct HostCacheStats {
     // once, no probe being able to resume from it on the Host (dead entries,
     // never written back).
     std::uint64_t dead_entries_not_written_back{0};
+    // What they evicted under write-back and left on the Disk instead of
+    // copying it to the Host: the Disk held it and the Host did not.
+    std::uint64_t disk_entries_not_written_back{0};
     // What they evicted under write-back and dropped as demoted entries
     // (SchedulerConfig::demote_superseded_state_checkpoints), never written
     // back; counted under the eviction's cause.

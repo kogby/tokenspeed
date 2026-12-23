@@ -217,6 +217,12 @@ published with the Host entries' metadata (access epoch, logical position,
 boundary kind) and the Host entries become clean. Entries already on Disk, a
 peer's demoted chain and superseded checkpoint inputs are not written.
 
+A Device eviction under write-back does not copy a block the Disk holds and
+the Host does not: a probe resumes from the Disk copy through a prefetch, and
+a second copy would take Host room that a whole segment or a Disk hit's read
+needs (`HostCacheStats::disk_entries_not_written_back`). The Disk entry keeps
+its own access epoch, so Disk retention is unchanged.
+
 Cleaning copies; it never removes anything from Host, so a partly cleaned
 segment opens no gap. A Host placement takes, in order: dead entries, entries
 the Device holds, clean entries, then dirty entries by recency. The

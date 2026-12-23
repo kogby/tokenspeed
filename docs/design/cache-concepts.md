@@ -1848,10 +1848,13 @@ Its responsibilities:
   by the request itself. Releasing an input does not invalidate its checkpoint
   for other requests; a deeper checkpoint cannot restore an earlier boundary.
   Unpublished slots are dropped, and so is a block no probe could resume from on the Host
-  (`DeadEntriesNotWrittenBack`). A record's `PendingHostStore` holds its
-  tree node, tail hint and Host presence until its segment settles, or until
-  a segment dropped unsettled goes, and a block the Host holds already
-  rides as that entry, never copied again. The invariants: eviction keeps the
+  (`DeadEntriesNotWrittenBack`). A block the Disk holds and the Host does not
+  is not recorded either: a probe resumes from it on the Disk
+  (`DiskEntriesNotWrittenBack`, `docs/rfcs/0006-disk-tier.md`). A record's
+  `PendingHostStore` holds its tree node, tail hint and Host presence until
+  its segment settles, or until a segment dropped unsettled goes, and a block
+  the Host holds already rides as that entry, never copied again. The
+  invariants: eviction keeps the
   Device's coverage closed from the root (a restore can open it, below) and a
   segment is never split; the plan that evicts drains its segments right
   after the build (`TierTransferManager::StartEvictionStores`), as one

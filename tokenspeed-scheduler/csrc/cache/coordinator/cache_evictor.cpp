@@ -240,8 +240,17 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
         const bool dead =
             (node->tail_tokens > 0 && !store_.Boundaries().Tails().Contains(key.content_hash)) ||
             (store_.NumStateGroups() > 0 && !node->HasCheckpointBoundaryInSubtree() && node->PendingHostStores() == 0);
+        // A block the Disk holds and the Host does not stays recoverable from
+        // the Disk (a Disk prefetch; Disk-only ancestors keep Host descendants
+        // live), so it is not copied again: a segment is placed whole or not at
+        // all, and the copy would take Host room another segment or a Disk
+        // hit's read needs.
+        const bool disk_backed = store_.DiskPool() != nullptr && index.Contains(*store_.DiskPool(), key) &&
+                                 !index.Contains(*store_.HostPool(), key);
         if (dead) {
             ++dead_entries_not_written_back_;
+        } else if (disk_backed) {
+            ++disk_entries_not_written_back_;
         } else {
             write_back_segment->members.push_back(
                 EvictedBlock{.key = key,
